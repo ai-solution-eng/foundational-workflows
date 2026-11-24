@@ -503,7 +503,19 @@ def _get_redis() -> Any:
         try:
             import redis  # type: ignore[import-untyped]
 
-            _redis_client = redis.from_url(_REDIS_URL, socket_timeout=2.0, socket_connect_timeout=2.0)
+            # P2-29 (audit 2026-11-20): the charts now generate a sticky
+            # REDIS_PASSWORD and redis-server runs --requirepass
+            # unconditionally, so a credential-less client can no longer
+            # authenticate (which silently killed the unlock cache AND the
+            # P2-20 shared rate-limit buckets).  Absent password = an
+            # unauthenticated redis, still supported for local/dev installs.
+            _redis_password = os.environ.get("REDIS_PASSWORD") or None
+            _redis_client = redis.from_url(
+                _REDIS_URL,
+                socket_timeout=2.0,
+                socket_connect_timeout=2.0,
+                password=_redis_password,
+            )
             _redis_client.ping()
             logger.info("Unlock cache: Redis backend connected at %s", _REDIS_URL)
         except Exception as exc:
@@ -810,14 +822,30 @@ async def _revoke_password_grants(name: str) -> tuple[int, int]:
 # ---------------------------------------------------------------------------
 # Password-failure throttling (brute-force mitigation)
 # ---------------------------------------------------------------------------
+#
+# P2-20 (audit 2026-11-20): the buckets used to live ONLY in this process's
+# memory — the 2026-10-02 "move to Redis" follow-up never landed, so the
+# scale charts (16 gunicorn workers x 10/300s) admitted ~160 attempts per
+# window per caller.  When REDIS_URL is configured the buckets are shared
+# counters in Redis (INCR + first-failure expiry, the unlock-cache's own
+# backend and key discipline); WITHOUT Redis the original per-process dict
+# is the fallback, byte-identical to before.
 
 _PW_FAIL_WINDOW = float(os.environ.get("PW_FAIL_WINDOW", "300.0"))  # seconds
 _PW_MAX_FAILURES = max(1, int(os.environ.get("PW_MAX_FAILURES", "10")))
+_PW_FAIL_KEY_PREFIX = "rag:pwfail:"
 _pw_fail_buckets: dict[str, list[float]] = {}
 _pw_fail_lock = threading.Lock()
 
 
 def _pw_failure_count(cid: str) -> int:
+    r = _get_redis()
+    if r is not None:
+        try:
+            val = r.get(_PW_FAIL_KEY_PREFIX + cid)
+            return int(val) if val is not None else 0
+        except Exception:
+            pass  # a Redis blip degrades to the in-process bucket below
     now = time.monotonic()
     with _pw_fail_lock:
         lst = _pw_fail_buckets.get(cid)
@@ -828,6 +856,15 @@ def _pw_failure_count(cid: str) -> int:
 
 
 def _pw_record_failure(cid: str) -> None:
+    r = _get_redis()
+    if r is not None:
+        try:
+            key = _PW_FAIL_KEY_PREFIX + cid
+            if int(r.incr(key)) == 1:
+                r.expire(key, max(1, int(_PW_FAIL_WINDOW)))
+            return
+        except Exception:
+            pass  # a Redis blip degrades to the in-process bucket below
     now = time.monotonic()
     with _pw_fail_lock:
         lst = _pw_fail_buckets.setdefault(cid, [])
@@ -840,6 +877,12 @@ def _pw_record_failure(cid: str) -> None:
 
 
 def _pw_reset_failures(cid: str) -> None:
+    r = _get_redis()
+    if r is not None:
+        try:
+            r.delete(_PW_FAIL_KEY_PREFIX + cid)
+        except Exception:
+            pass
     with _pw_fail_lock:
         _pw_fail_buckets.pop(cid, None)
 
@@ -858,6 +901,11 @@ def _check_pw_throttle(cid: str) -> None:
     P0-1 remediation makes the header trustworthy again by pairing it with
     an enforcing-proxy assertion; this coupling is NOT a bug to "fix" by
     dropping the throttle.
+
+    P2-20 (audit 2026-11-20): the buckets are SHARED via Redis when REDIS_URL
+    is configured (every gunicorn worker and replica counts into the same
+    per-cid window); without Redis they are per-process — the documented
+    single-process fallback.
     """
     if _pw_failure_count(cid) >= _PW_MAX_FAILURES:
         raise HTTPException(429, "Too many password attempts — try again later.")
@@ -933,10 +981,14 @@ async def _require_dataset_password(
     If *request* is provided, the unlock cache is also checked so that a
     previously-unlocked session can skip the password.
 
-    The blocking parts (the NFS meta read in ``has_password`` and the
-    PBKDF2-600k hashing in ``verify_password`` — ~0.2–0.5s of pure CPU) run
-    in ``sync_pool``: hashing on the event loop stalled every concurrent
-    request for the duration of each attempt.
+    The blocking parts run in ``sync_pool``: the NFS meta read in
+    ``has_password``, the PBKDF2-600k hashing in ``verify_password`` (~0.2–0.5s of
+    pure CPU), and — P1-18 (audit 2026-11-20) — the D16 selection-store
+    read (an NFS json read under fcntl) and the unlock-cache Redis GET/SET
+    (a 2s-timeout round trip): those ran inline on the event loop, so every
+    request to a protected dataset (and every 2-3s upload-status poll) on a
+    Redis deployment blocked the loop, and a Redis blip serialised into a
+    full-pod freeze.
     """
     loop = asyncio.get_running_loop()
     if not await loop.run_in_executor(sync_pool, dm.has_password, name):
@@ -945,9 +997,10 @@ async def _require_dataset_password(
 
     # 0. D16: a saved selection password (the identity verified it once at
     #    selection time — selecting a protected dataset IS the unlock).
+    #    P1-18: offloaded — the store read is NFS + fcntl.
     if request is not None:
         identity = _clients_registry.current_identity()
-        saved = _access_store.selection_password(identity, name)
+        saved = await loop.run_in_executor(sync_pool, _access_store.selection_password, identity, name)
         if saved:
             return
 
@@ -957,7 +1010,8 @@ async def _require_dataset_password(
         if await loop.run_in_executor(sync_pool, dm.verify_password, name, password):
             _pw_reset_failures(cid)
             if request is not None:
-                _unlock_cache_set(name, cid, password)
+                # P1-18: offloaded — a Redis SET must not run on the loop.
+                await loop.run_in_executor(sync_pool, _unlock_cache_set, name, cid, password)
             return
         _pw_record_failure(cid)
         raise HTTPException(403, f"Incorrect password for dataset '{name}'")
@@ -965,10 +1019,11 @@ async def _require_dataset_password(
     # 2. Check the unlock cache (trust the cached password without
     #    re-hashing — it was verified when first cached, and the TTL
     #    is short.  Re-verifying with PBKDF2-600k would add ~0.5s to
-    #    every cached request.)
+    #    every cached request.)  P1-18: offloaded — a Redis GET must
+    #    not run on the loop.
     if request is not None:
         cid = _unlock_client_id(request)
-        cached = _unlock_cache_get(name, cid)
+        cached = await loop.run_in_executor(sync_pool, _unlock_cache_get, name, cid)
         if cached is not None:
             return
 
@@ -1394,8 +1449,11 @@ def _rag_acl_path_denial(path: str, method: str, identity) -> "str | None":
         pre-empt it, or self-service could never add anything).
       * ``/api/datasets/{name}(/…)`` — dataset must be in the key's ACL ∪
         self-selections (D16: the access store widens, never narrows).
-      * everything else (federated /api/search, staging, …) — allowed; the
+      * everything else (federated /api/search, …) — allowed; the
         federated resolution filters ACL-denied datasets itself.
+      * EXCEPT (P2-21, audit 2026-11-20): POST /api/staging is refused for
+        the D20 anonymous fallback and for zero-grant keys — bytes on the
+        shared PVC with no searchable world is disk-fill, not access.
     """
     if path.startswith("/api/admin"):
         return "Dataset ACLs are configured (D15): this API key has no admin access."
@@ -1410,6 +1468,20 @@ def _rag_acl_path_denial(path: str, method: str, identity) -> "str | None":
         # allowed" bucket and silently bypass the create gate.
         if not _identity_may_create(identity):
             return "Dataset creation is not permitted for this identity (see RAG_DATASETS_CREATE_ALLOWED and the per-user can_create_datasets override)."
+        return None
+    if method == "POST" and path.rstrip("/") == "/api/staging":
+        # P2-21 (audit 2026-11-20): staging writes caller-supplied bytes onto
+        # the shared PVC and exists only to feed a search — the D20 anonymous
+        # fallback and a zero-grant key have NO world to search in, so their
+        # staged files were nothing but unauthenticated disk-fill.  Refuse
+        # both (fail-closed); admins and keys with grants keep the flow.
+        if identity is None:
+            return "Staging requires an authenticated identity."
+        if identity.kind == "client":
+            if identity.name == "__anonymous__":
+                return "Staging requires an authenticated identity (the anonymous fallback identity cannot stage)."
+            if not identity.datasets:
+                return "This API key has no dataset grants (D15): staging is not permitted."
         return None
     name = _clients_registry.dataset_name_from_path(path)
     if name is not None:
@@ -1557,7 +1629,8 @@ def _presented_pairs(request: Request) -> "list[tuple[str, str]]":
 # MAX_UPLOAD_BYTES caps the stream); every other declared-oversized body is
 # refused.  A body with no Content-Length and a non-JSON type is a
 # documented residual (declared-check only — the counting receive stays
-# JSON-scoped to keep the swap off non-JSON request paths).
+# JSON-scoped, exact application/json plus every RFC 6839 application/*+json
+# subtype since P1-19, to keep the swap off non-JSON request paths).
 #
 # ORDERING TRUTH (cross-validation P1-2 — the previous comment had it
 # backwards): first-registered = INNERMOST, so the effective chain is
@@ -1593,7 +1666,14 @@ async def _json_body_cap(request: Request, call_next):
         content_type = (request.headers.get("content-type") or "").split(";")[0].strip().lower()
         # Multipart is disk-spooled by Starlette and capped by the existing
         # MAX_UPLOAD_BYTES streaming guard — never RAM-buffered wholesale.
-        is_json = content_type == "application/json"
+        # P1-19 (audit 2026-11-20): honour the RFC 6839 +json structured-
+        # syntax suffix — Starlette/FastAPI parse application/<x>+json as
+        # JSON for Body() routes, so a chunked (no Content-Length) request
+        # with a JSON subtype buffered uncounted while only the exact type
+        # was capped.
+        is_json = content_type == "application/json" or (
+            content_type.startswith("application/") and content_type.endswith("+json")
+        )
         if content_type == "multipart/form-data":
             return await call_next(request)
         declared = request.headers.get("content-length")
@@ -1608,7 +1688,9 @@ async def _json_body_cap(request: Request, call_next):
                 },
                 status_code=413,
             )
-        # Counting-receive enforcement: JSON only (cross-validation P0-1
+        # Counting-receive enforcement: JSON only — exact application/json
+        # plus every RFC 6839 application/*+json subtype (P1-19; the parsers
+        # accept the subtypes, so the cap must too) (cross-validation P0-1
         # follow-up — the receive swap stays scoped so non-JSON request
         # paths never carry it; non-JSON bodies WITHOUT a Content-Length
         # header are a documented residual, refused by the endpoint's own
@@ -3933,6 +4015,62 @@ async def api_stats(request: Request = None) -> dict[str, Any]:  # type: ignore[
             _clients_registry.reset_current_identity(token)
 
 
+# P2-37 (audit 2026-11-20): /api/stats used to rglob+stat every visible
+# dataset's files/ directory on EVERY call — the SPA polls it every ~30s, so
+# a 1000-file dataset cost ~1000 NFS stats per poll per caller.  The walk is
+# TTL-cached per dataset name (RAG_STATS_STORAGE_TTL seconds, default 300;
+# 0 disables).  Bounded staleness is fine for a stats poll; a DELETED-and-
+# recreated dataset name can report the old size until the entry expires
+# (the entry is capped and TTL-expired, so it cannot grow unbounded).
+_stats_storage_cache: dict[str, tuple[float, int]] = {}
+_stats_storage_lock = threading.Lock()
+_STATS_STORAGE_CACHE_MAX = 4096
+_STATS_STORAGE_TTL_DEFAULT = 300.0
+
+
+def _stats_storage_ttl() -> float:
+    """The storage-bytes cache TTL (RAG_STATS_STORAGE_TTL, read per call —
+    the house env convention; 0 disables the cache)."""
+    raw = os.environ.get("RAG_STATS_STORAGE_TTL", "").strip()
+    try:
+        val = float(raw) if raw else _STATS_STORAGE_TTL_DEFAULT
+    except ValueError:
+        return _STATS_STORAGE_TTL_DEFAULT
+    return max(0.0, val)
+
+
+def _dataset_storage_bytes(dm: "DatasetManager", name: str) -> int:
+    """Sum of the dataset's files/ sizes, TTL-cached (P2-37).
+
+    The walk itself is the pre-existing one (rglob + stat per file, hidden
+    dotfiles skipped, OSError-tolerant) — only its reuse is cached.
+    """
+    ttl = _stats_storage_ttl()
+    now = time.monotonic()
+    if ttl > 0:
+        with _stats_storage_lock:
+            hit = _stats_storage_cache.get(name)
+            if hit is not None and now - hit[0] < ttl:
+                return hit[1]
+    files_dir = dm._dataset_dir(name) / "files"
+    total = 0
+    if files_dir.is_dir():
+        for f in files_dir.rglob("*"):
+            try:
+                if f.is_file() and not f.name.startswith("."):
+                    total += f.stat().st_size
+            except OSError:
+                continue
+    if ttl > 0:
+        with _stats_storage_lock:
+            _stats_storage_cache[name] = (now, total)
+            if len(_stats_storage_cache) > _STATS_STORAGE_CACHE_MAX:
+                oldest = sorted(_stats_storage_cache, key=lambda k: _stats_storage_cache[k][0])
+                for k in oldest[: len(_stats_storage_cache) - _STATS_STORAGE_CACHE_MAX]:
+                    _stats_storage_cache.pop(k, None)
+    return total
+
+
 async def _stats_body(identity) -> dict[str, Any]:
     """The /api/stats payload for *identity* (already resolved or None)."""
     try:
@@ -3951,14 +4089,8 @@ async def _stats_body(identity) -> dict[str, Any]:
         storage_bytes = 0
         for ds in visible:
             documents += int(ds.get("document_count", 0) or 0)
-            files_dir = dm._dataset_dir(str(ds.get("name", ""))) / "files"
-            if files_dir.is_dir():
-                for f in files_dir.rglob("*"):
-                    try:
-                        if f.is_file() and not f.name.startswith("."):
-                            storage_bytes += f.stat().st_size
-                    except OSError:
-                        continue
+            # P2-37: the per-dataset walk is TTL-cached (see the helper).
+            storage_bytes += _dataset_storage_bytes(dm, str(ds.get("name", "")))
         return total, len(visible), documents, storage_bytes
 
     total = visible = documents = storage_bytes = 0
@@ -4843,6 +4975,28 @@ async def _agentic_dataset_search(
         return results, AgenticTrace(rounds=1, queries=[query_text(query)], stop_reason="error_fallback")
 
 
+async def _acheck_media_url_policy(url: str) -> None:
+    """Offloaded :func:`_check_media_url_policy` (P1-16, audit 2026-11-20).
+
+    The media policy resolves DNS — a BLOCKING socket.getaddrinfo — and this
+    used to run inline on the event loop inside the POST-search handler, so
+    any admitted key submitting a query media URL with an unresolvable host
+    stalled the single-uvicorn pod for the resolver timeout per request
+    (healthz and all traffic froze behind it).  The codebase convention for
+    exactly this call offloads it (rag_system / model_adapters
+    _avalidate_fetch_url); this mirrors that pattern.  A sync (worker-thread)
+    caller runs the check directly.
+    """
+    import functools
+
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        _check_media_url_policy(url)
+        return
+    await loop.run_in_executor(None, functools.partial(_check_media_url_policy, url))
+
+
 @app.post("/api/datasets/{name}/search")
 async def api_search_multimodal(
     name: str,
@@ -4936,7 +5090,9 @@ async def api_search_multimodal(
                 urls = value if isinstance(value, list) else [value]
                 for u in urls:
                     if isinstance(u, str):
-                        _check_media_url_policy(u)
+                        # P1-16: offloaded — the policy resolves DNS and must
+                        # never run inline on the event loop (see the helper).
+                        await _acheck_media_url_policy(u)
         except ValueError as exc:
             raise HTTPException(400, f"Query media rejected: {exc}")
 
@@ -5093,7 +5249,11 @@ async def _federated_judge(dm: DatasetManager, targets: list[str]) -> "Any":
     the caller then runs a single plain round.
     """
     loop = asyncio.get_running_loop()
-    for name in targets:
+    # P2-9 (audit 2026-11-20): iterate in a DETERMINISTIC order.  The chat model
+    # is server-wide, so any target can judge -- but walking the caller's list
+    # order meant ["a","b"] and ["b","a"] could pick different models for the
+    # same query.  Sorting makes the choice reproducible.
+    for name in sorted(targets):
         try:
             rag = await loop.run_in_executor(sync_pool, dm._get_rag, name)
         except Exception:
@@ -5219,8 +5379,15 @@ async def _federated_rest_search(
                 # dm.search reports the retrieval lane as an entry field and
                 # strips the private stamp from content, but the lane-aware
                 # merge below (and the shared rerank helper) still read it.
-                if isinstance(doc, dict) and extra.get("score_kind") == "rrf" and "_score_kind" not in doc:
-                    doc["_score_kind"] = "rrf"
+                # P1-9 (audit 2026-11-20): maxsim is a real lane — flattening it
+                # to "cosine" here made a late-reranked hit rank in the wrong
+                # federated lane and mislabelled the score to REST clients.
+                if (
+                    isinstance(doc, dict)
+                    and extra.get("score_kind") in ("rrf", "maxsim")
+                    and "_score_kind" not in doc
+                ):
+                    doc["_score_kind"] = str(extra["score_kind"])
                 if extra:
                     extra_fields[id(doc)] = extra
                 entries.append((name, doc, float(entry.get("score", 0.0))))
@@ -5269,8 +5436,10 @@ async def _federated_rest_search(
                 # rerank copy re-stamps the private keys on the doc instead.
                 if "_reranker_score" in doc:
                     entry_out["score_kind"] = "reranker"
+                elif doc.get("_score_kind") in ("rrf", "maxsim"):
+                    entry_out["score_kind"] = str(doc["_score_kind"])
                 elif "_score_kind" in doc:
-                    entry_out["score_kind"] = "rrf" if doc["_score_kind"] == "rrf" else "cosine"
+                    entry_out["score_kind"] = "cosine"
                 else:
                     entry_out.setdefault("score_kind", "cosine")
                 if "_retrieval_score" in doc:
@@ -7832,7 +8001,14 @@ def _sso_clear_cookie_headers() -> list[tuple[str, str]]:
 async def oauth_login(next: str = "/"):
     """Start the SSO round trip: redirect the browser to the realm's
     authorization endpoint with a CSRF ``state`` planted in a short-lived
-    cookie.  404 when SSO is inert (the route does not exist then)."""
+    cookie.  404 when SSO is inert (the route does not exist then).
+
+    P1-17 (audit 2026-11-20): the URL build - which fetches discovery over
+    the network (blocking urllib, up to the fetch timeout) - runs in an
+    executor, never inline on the event loop: it used to run inline, so
+    under IdP degradation every unauthenticated /oauth/login froze the
+    whole single-uvicorn pod for the timeout."""
+    loop = asyncio.get_running_loop()
     from starlette.responses import RedirectResponse
 
     from multimodal_rag.utils import oidc_sso
@@ -7845,12 +8021,18 @@ async def oauth_login(next: str = "/"):
     # parameter after it would plant a wrong state cookie and fail every
     # login with no diagnostic.
     state = oidc_sso.new_state()
-    url = oidc_sso.build_authorization_url(state)
+    # P1-17: the build (with its discovery fetch) is OFF the event loop.
+    url = await loop.run_in_executor(None, oidc_sso.build_authorization_url, state)
     if not url:
         raise HTTPException(503, "OIDC provider discovery unavailable — try again shortly")
+    # P2-3 (audit 2026-11-20): PKCE S256 — the verifier is derived per
+    # attempt from the state (oidc_sso.pkce_verifier explains why it cannot
+    # ride the cookie or the URL); the URL carries only its S256 challenge.
+    url = oidc_sso.append_pkce_challenge(url, state)
     # The state cookie value is "<state>|<percent-encoded safe-next>" — the
-    # callback splits it back and decodes the target (never trusting the query
-    # string for the redirect target).
+    # callback splits it back and decodes the target (never trusting the
+    # query string for the redirect target).  (P2-3's PKCE verifier
+    # deliberately does NOT ride here — see oidc_sso.pkce_verifier.)
     #
     # P1-3 (audit 2026-11-10): the target is PERCENT-ENCODED here and decoded
     # at the callback.  It rides inside a raw Set-Cookie header value, so a
@@ -7876,7 +8058,22 @@ async def oauth_callback(request: Request, code: str = "", state: str = ""):
     open redirect would launder the auth code).
 
     Every failure redirects to the homepage WITHOUT a cookie (fail closed,
-    no error detail leaked)."""
+    no error detail leaked).
+
+    P1-17 (audit 2026-11-20): every blocking leg — the code exchange
+    (form POST to the IdP, 8s default timeout), the token verification
+    inside resolve_presented (a JWKS fetch on an unknown kid) and the
+    cookie max-age's own verify — runs in an executor, never inline
+    on the event loop: a degraded IdP used to freeze the pod per
+    unauthenticated callback.
+
+    P1-17 (audit 2026-11-20): deliberately a PLAIN def — the code exchange
+    (blocking urllib, 8s default timeout) and the token verification inside
+    resolve_presented (a JWKS fetch on an unknown kid) run in the threadpool
+    instead of on the event loop; the handler used to do both inline, so a
+    degraded IdP froze the pod per unauthenticated callback."""
+
+    loop = asyncio.get_running_loop()
     from starlette.responses import RedirectResponse
 
     from multimodal_rag.utils import oidc_sso
@@ -7891,7 +8088,14 @@ async def oauth_callback(request: Request, code: str = "", state: str = ""):
     if not oidc_sso.state_matches(cookie_state, state):
         logger.warning("OIDC SSO callback: state mismatch (CSRF check failed)")
         return RedirectResponse("/?sso=error", status_code=302)
-    token_response = oidc_sso.exchange_code(code)
+    # P2-3: the PKCE verifier is derived from the attempt's own state
+    # (oidc_sso.pkce_verifier) — the IdP checks it against the challenge
+    # the login attempt planted, so a code intercepted without its attempt
+    # is worthless even before the client secret comes into it.  P1-17:
+    # the exchange itself (a blocking form POST) is off the loop.
+    token_response = await loop.run_in_executor(
+        None, oidc_sso.exchange_code, code, oidc_sso.pkce_verifier(cookie_state)
+    )
     if not token_response:
         return RedirectResponse("/?sso=error", status_code=302)
     token = str(token_response.get("access_token") or "")
@@ -7900,20 +8104,21 @@ async def oauth_callback(request: Request, code: str = "", state: str = ""):
     # Verify with the D21 machinery — the same pipeline every credential
     # goes through (RS256/JWKS, iss/aud/exp).  An unverifiable token never
     # becomes a session.
-    ident = _clients_registry.resolve_presented([token])
+    ident = await loop.run_in_executor(None, _clients_registry.resolve_presented, [token])
     if ident is None:
         logger.warning("OIDC SSO callback: token did not resolve to an identity (verification failed)")
         return RedirectResponse("/?sso=error", status_code=302)
     # P1-3: the target rode in the cookie percent-encoded (it must never reach
     # a header value raw); safe_next_path is re-applied to the DECODED value,
     # so a hand-set cookie still cannot open a redirect.
+    max_age = await loop.run_in_executor(None, oidc_sso.cookie_max_age_for, token)  # P1-17: may verify
     from urllib.parse import unquote
 
     target = oidc_sso.safe_next_path(unquote(cookie_target or "/"))
     resp = RedirectResponse(target, status_code=302)
     for header in _sso_cookie_headers(
         token,
-        oidc_sso.cookie_max_age_for(token),
+        max_age,
         oidc_sso.cookie_secure(),
     ):
         resp.headers.append(*header)

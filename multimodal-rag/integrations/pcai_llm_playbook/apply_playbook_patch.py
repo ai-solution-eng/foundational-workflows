@@ -127,12 +127,13 @@ MEMORY_WRITE_BLOCK = (
     + "    source: str,\n"
     + "    key_id: uuid.UUID | None,\n"
     + "    trace_messages: list[dict[str, Any]] | None = None,\n"
+    + "    request_id: str = \"\",\n"
     + ") -> str:\n"
-    + '    """Split the optional Playbook section off a distilled summary.\n'
+    + "    \"\"\"Split the optional Playbook section off a distilled summary.\n"
     + "\n"
-    + '    Overlay behaviour (Feature A): the "## Playbook" section is stripped\n'
+    + "    Overlay behaviour (Feature A): the \"## Playbook\" section is stripped\n"
     + "    from the summary body, and when it parses as a valid playbook a\n"
-    + '    SECOND, best-effort memory of kind "playbook" is written. Never\n'
+    + "    SECOND, best-effort memory of kind \"playbook\" is written. Never\n"
     + "    raises and never changes the summary write's (ok, detail) result or\n"
     + "    its verdict: a playbook-write failure is logged and swallowed.\n"
     + "\n"
@@ -144,9 +145,15 @@ MEMORY_WRITE_BLOCK = (
     + "    DISCARDED, never merged, and the stored body is rewritten with the\n"
     + "    server-side label. A trace with no tool data, or trace_messages=None,\n"
     + "    gives the structural gate nothing to judge: the model's claimed\n"
-    + '    outcome may be stored but is stamped outcome_source="unverified" -\n'
-    + '    "inferred" is reserved for labels derived from trace signals.\n'
-    + '    """\n'
+    + "    outcome may be stored but is stamped outcome_source=\"unverified\" -\n"
+    + "    \"inferred\" is reserved for labels derived from trace signals.\n"
+    + "\n"
+    + "    EVIDENCE REF (B6, 2026-11-23): the stored metadata carries\n"
+    + "    evidence_ref - \"request:<request_id>\" when the caller passed the\n"
+    + "    originating turn, else \"thread:<session_id>\" - so a reader can trace a\n"
+    + "    procedure back to the trace it came from. evidence_thread keeps the\n"
+    + "    bare session id (the store record vocabulary already echoes it).\n"
+    + "    \"\"\"\n"
     + "    from datetime import UTC, datetime\n"
     + "\n"
     + "    try:\n"
@@ -157,6 +164,7 @@ MEMORY_WRITE_BLOCK = (
     + "            format_playbook_section,\n"
     + "            infer_outcome,\n"
     + "            parse_playbook,\n"
+    + "            playbook_evidence_ref,\n"
     + "            playbook_key,\n"
     + "            strip_playbook_section,\n"
     + "        )\n"
@@ -172,8 +180,8 @@ MEMORY_WRITE_BLOCK = (
     + "            return body\n"
     + "        if trace_messages is not None and not emission_eligible(trace_messages):\n"
     + "            log.debug(\n"
-    + '                "playbook gate: session not eligible (key=%s, session=%s)"\n'
-    + '                " - section stripped from the summary, no playbook written",\n'
+    + "                \"playbook gate: session not eligible (key=%s, session=%s)\"\n"
+    + "                \" - section stripped from the summary, no playbook written\",\n"
     + "                key_id,\n"
     + "                session_id[:16],\n"
     + "            )\n"
@@ -184,57 +192,66 @@ MEMORY_WRITE_BLOCK = (
     + "            outcome, outcome_source = infer_outcome(trace_messages)\n"
     + "            if outcome == OUTCOME_UNKNOWN:\n"
     + "                # the trace carried NO tool data: nothing was inferable -\n"
-    + '                # store the model\'s claim stamped "unverified", never\n'
-    + '                # "inferred" (lead ruling F1/F2)\n'
-    + '                outcome = str(playbook.get("outcome") or "")\n'
+    + "                # store the model's claim stamped \"unverified\", never\n"
+    + "                # \"inferred\" (lead ruling F1/F2)\n"
+    + "                outcome = str(playbook.get(\"outcome\") or \"\")\n"
     + "                outcome_source = OUTCOME_UNVERIFIED\n"
     + "        else:\n"
     + "            # no trace at all: the same honesty rule - the model's claim\n"
-    + '            # is stored but stamped "unverified" (lead ruling F2)\n'
-    + '            outcome = str(playbook.get("outcome") or "")\n'
+    + "            # is stored but stamped \"unverified\" (lead ruling F2)\n"
+    + "            outcome = str(playbook.get(\"outcome\") or \"\")\n"
     + "            outcome_source = OUTCOME_UNVERIFIED\n"
-    + '        playbook["outcome"] = outcome\n'
-    + '        signature = str(playbook.get("task_signature") or "")\n'
+    + "        playbook[\"outcome\"] = outcome\n"
+    + "        signature = str(playbook.get(\"task_signature\") or \"\")\n"
     + "        args = build_add_memory_arguments(\n"
     + "            format_playbook_section(playbook),\n"
     + "            session_id,\n"
     + "            source,\n"
-    + '            "playbook",\n'
+    + "            \"playbook\",\n"
     + "        )\n"
-    + '        args["metadata"].update(\n'
+    + "        args[\"metadata\"].update(\n"
     + "            {\n"
-    + '                "playbook_key": playbook_key(signature),\n'
-    + '                "task_signature": signature,\n'
-    + '                "applies_when": list(playbook.get("applies_when") or []),\n'
-    + '                "steps": list(playbook.get("steps") or []),\n'
-    + '                "failure_modes": list(playbook.get("failure_modes") or []),\n'
-    + '                "outcome": outcome,\n'
-    + '                "outcome_source": outcome_source,\n'
-    + '                "last_validated": datetime.now(UTC).isoformat(timespec="seconds"),\n'
-    + '                "success_count": 0,\n'
-    + '                "fail_count": 0,\n'
-    + '                "evidence_thread": session_id,\n'
+    + "                \"playbook_key\": playbook_key(signature),\n"
+    + "                \"task_signature\": signature,\n"
+    + "                \"applies_when\": list(playbook.get(\"applies_when\") or []),\n"
+    + "                \"steps\": list(playbook.get(\"steps\") or []),\n"
+    + "                \"failure_modes\": list(playbook.get(\"failure_modes\") or []),\n"
+    + "                \"outcome\": outcome,\n"
+    + "                \"outcome_source\": outcome_source,\n"
+    + "                \"last_validated\": datetime.now(UTC).isoformat(timespec=\"seconds\"),\n"
+    + "                \"success_count\": 0,\n"
+    + "                \"fail_count\": 0,\n"
+    + "                \"evidence_thread\": session_id,\n"
+    + "                # B6 (2026-11-23): the trace anchor for the turn that\n"
+    + "                # produced this procedure. \"request:<id>\" when the caller\n"
+    + "                # passed one (the agent_traces join key), else\n"
+    + "                # \"thread:<session>\" - see playbook.playbook_evidence_ref.\n"
+    + "                # A reader (and the future judge) can go from a stored\n"
+    + "                # playbook back to the turn it was inferred from.\n"
+    + "                \"evidence_ref\": playbook_evidence_ref(session_id, request_id),\n"
     + "            }\n"
     + "        )\n"
     + "        try:\n"
     + "            ok, detail = await mcp_call(args)\n"
     + "            if not ok:\n"
     + "                log.warning(\n"
-    + '                    "playbook memory write refused (key=%s, session=%s): %s",\n'
+    + "                    \"playbook memory write refused (key=%s, session=%s): %s\",\n"
     + "                    key_id,\n"
     + "                    session_id[:16],\n"
     + "                    str(detail)[:120],\n"
     + "                )\n"
     + "        except Exception as exc:\n"
     + "            log.warning(\n"
-    + '                "playbook memory write failed (key=%s, session=%s): %s",\n'
+    + "                \"playbook memory write failed (key=%s, session=%s): %s\",\n"
     + "                key_id,\n"
     + "                session_id[:16],\n"
     + "                type(exc).__name__,\n"
     + "            )\n"
     + "    except Exception:  # pragma: no cover - the overlay must never break a write\n"
-    + '        log.warning("playbook emission fault (key=%s)", key_id, exc_info=True)\n'
+    + "        log.warning(\"playbook emission fault (key=%s)\", key_id, exc_info=True)\n"
     + "    return body\n"
+    + "\n"
+    + "\n"
     + END_MARK
 )
 
@@ -245,11 +262,17 @@ SIGNATURE_ANCHOR = "    verdict_out: list[str] | None = None,\n) -> tuple[bool, 
 SIGNATURE_NEW = (
     "    verdict_out: list[str] | None = None,\n"
     "    trace_messages: list[dict[str, Any]] | None = None,\n"
+    # B6 (2026-11-23): the originating turn, so the emitted playbook carries an
+    # evidence_ref. The overlay block CALLS write_memory's helper with this
+    # keyword, so omitting it here would leave the patched file raising
+    # TypeError on its own call site.
+    '    request_id: str = "",\n'
     ") -> tuple[bool, str]:"
 )
 SIGNATURE_MARK = (
     "    verdict_out: list[str] | None = None,\n"
     "    trace_messages: list[dict[str, Any]] | None = None,\n"
+    '    request_id: str = "",\n'
     ") -> tuple[bool, str]:"
 )
 
@@ -268,6 +291,7 @@ OVERLAY_CALL_NEW = (
     "        source=source,\n"
     "        key_id=key_id,\n"
     "        trace_messages=trace_messages,\n"
+    "        request_id=request_id,\n"
     "    )\n"
     "\n"
     "    try:\n"
@@ -299,6 +323,7 @@ ROUTES_SITE_SCHED_CONV_NEW = (
     "        fallback_session_id=str(cid),\n"
     "        verdict_out=verdict,\n"
     '        trace_messages=conv.get("messages") or [],\n'
+    "        request_id=request_id,\n"
     "    )"
 )
 # the scheduled-conv site is the only one whose tail goes str(cid) ->
@@ -309,6 +334,7 @@ ROUTES_SITE_SCHED_CONV_MARK = (
     "        fallback_session_id=str(cid),\n"
     "        verdict_out=verdict,\n"
     '        trace_messages=conv.get("messages") or [],\n'
+    "        request_id=request_id,\n"
     "    )"
 )
 

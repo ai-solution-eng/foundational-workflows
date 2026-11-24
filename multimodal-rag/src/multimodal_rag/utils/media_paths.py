@@ -8,7 +8,10 @@ inside user-supplied documents (REST ``POST /documents``, MCP ``add_memory``)
 so an unvalidated ``file:///etc/passwd`` or bare ``/etc/passwd`` in a
 document dict was an arbitrary-file-read channel.
 
-Configuration (read once at import):
+Configuration (re-read per call — P2-23, audit 2026-11-20: the import-time
+parse below remains the fallback for an UNSET variable, so a hot config
+change takes effect without a restart and the check can never disagree
+with the rejection message's own re-read):
 
 * ``MEDIA_ALLOW_PATH_PREFIXES`` — os.pathsep-separated prefixes, e.g.
   ``/data/datasets:/data/staging``.  Default: ``DATA_PATH/datasets`` +
@@ -44,23 +47,50 @@ _MEDIA_ALLOW_PATH_PREFIXES: tuple[str, ...] = tuple(
 _MEDIA_ALLOW_ANY = "*" in _MEDIA_ALLOW_PATH_PREFIXES
 
 
+def _media_allow_prefixes() -> tuple[str, ...]:
+    """The EFFECTIVE local-path allowlist (P2-23, audit 2026-11-20).
+
+    MEDIA_ALLOW_PATH_PREFIXES is re-read PER CALL: the old import-time
+    freeze made a hot config change silently ignored and let the rejection
+    message (which re-read the env) disagree with the check that fired.
+    When the variable is UNSET the import-time parse above applies
+    unchanged — it is the documented default and the seam tests
+    monkeypatch.
+    """
+    raw = os.environ.get("MEDIA_ALLOW_PATH_PREFIXES")
+    if raw is None:
+        # Unset: the import-time parse governs, including the import-time
+        # "*" escape flag (both module constants stay the patchable seam).
+        if _MEDIA_ALLOW_ANY:
+            return ("*",)
+        return _MEDIA_ALLOW_PATH_PREFIXES
+    return tuple(
+        os.path.normpath(p).rstrip(os.sep)
+        for p in raw.split(os.pathsep)
+        if p.strip()
+    )
+
+
 def _media_path_allowed(raw: str) -> bool:
     """True if *raw* (a file:// or local path) is inside an allowed prefix.
 
     With no configured prefixes nothing is allowed (fail-closed).  The env
     default is ``DATA_PATH``/datasets + ``DATA_PATH``/staging.  The special
-    prefix value ``*`` allows any path (dev/test escape hatch).
+    prefix value ``*`` allows any path (dev/test escape hatch).  The
+    allowlist is re-read per call (P2-23) so a hot config change applies
+    on the next check.
     """
-    if _MEDIA_ALLOW_ANY:
+    prefixes = _media_allow_prefixes()
+    if "*" in prefixes:
         return True
-    if not _MEDIA_ALLOW_PATH_PREFIXES:
+    if not prefixes:
         return False
     p = raw.removeprefix("file://")
     try:
         resolved = os.path.realpath(p)
     except Exception:
         return False
-    for prefix in _MEDIA_ALLOW_PATH_PREFIXES:
+    for prefix in prefixes:
         if resolved == prefix or resolved.startswith(prefix + os.sep):
             return True
     return False
@@ -104,12 +134,12 @@ def _validate_media_ref(ref: str, key: str = "media") -> None:
             f"POST /api/datasets/{{name}}/batch-urls instead"
         )
     if not _media_path_allowed(ref):
-        prefixes = (
-            os.environ.get("MEDIA_ALLOW_PATH_PREFIXES") or f"{_DEFAULT_DATA_PATH}/datasets:{_DEFAULT_DATA_PATH}/staging"
-        )
+        # P2-23: report the SAME effective allowlist the check just enforced
+        # (a raw env re-read can disagree with it after a hot change).
+        effective = _media_allow_prefixes()
         raise MediaRefError(
             f"Document field '{key}': local media path '{ref}' is outside the allowed prefixes "
-            f"(MEDIA_ALLOW_PATH_PREFIXES={prefixes})"
+            f"(MEDIA_ALLOW_PATH_PREFIXES={os.pathsep.join(effective) if effective else '<none — fail-closed>'})"
         )
 
 

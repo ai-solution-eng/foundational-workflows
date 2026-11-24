@@ -745,11 +745,19 @@ def test_preview_math_and_labels(base_path: str, embedder: Any) -> None:
     assert out["estimated_input_tokens_per_chunk"] > contextualizer.sample_preamble_tokens()
 
 
-def test_preview_doubles_for_hybrid_collections(base_path: str, embedder: Any) -> None:
+def test_preview_does_not_double_a_hybrid_collection(base_path: str, embedder: Any) -> None:
+    """P2-17 (audit 2026-11-20): a twin adds a POINT, not an LLM call.
+
+    This fake collection cannot report a twin count, so the preview falls back
+    to the points-only basis — the honest upper bound — never to the old
+    points x 2, which overstated the call count 2x (text-only corpora: no
+    twins at all) to 4x (image-heavy: half the points are twins).
+    """
     dm = _preview_dm(base_path, embedder, _StubVLM(), points=50, hybrid=True)
     out = dm.contextualize_preview("ds")
-    assert out["estimated_chunk_count"] == 100, "real-text chunks get text-only twins — ×2"
-    assert out["hybrid_twin_multiplier"] == 2
+    assert out["estimated_chunk_count"] == 50, "twin points must never double the LLM-call estimate"
+    assert out["twin_point_count"] == 0
+    assert out["hybrid_twin_multiplier"] == 2, "the points-after-ingest label is unchanged"
 
 
 def test_preview_falls_back_to_meta_count(base_path: str, embedder: Any) -> None:

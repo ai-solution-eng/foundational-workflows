@@ -110,7 +110,11 @@ def test_values_seed_model_keys(chart):
 @pytest.mark.skipif(not _helm_available(), reason="helm binary not available")
 @pytest.mark.parametrize("chart", CHARTS)
 def test_unset_values_render_empty_never_generated(chart):
-    """No material is invented for model/S3/Redis keys (unlike REST keys)."""
+    """No material is invented for model/S3 keys (unlike REST keys).
+
+    P2-29 (2026-11-20): REDIS_PASSWORD is the exception in the SCALE charts —
+    an unset password now generates a sticky one instead of silently shipping
+    an unauthenticated Redis; the base chart (no redis-server) keeps ""."""
     data = _model_keys_secret(_render_ok(chart, "--set", "security.existingSecret=operator-owned"))
     for key in (
         "MODEL_EMBEDDER_API_KEY",
@@ -119,9 +123,15 @@ def test_unset_values_render_empty_never_generated(chart):
         "MODEL_ASR_API_KEY",
         "S3_ACCESS_KEY_ID",
         "S3_SECRET_ACCESS_KEY",
-        "REDIS_PASSWORD",
     ):
         assert f'{key}: ""' in data
+    match = re.search(r'REDIS_PASSWORD: "(.*)"', data)
+    assert match is not None, "REDIS_PASSWORD must always be rendered"
+    redis_pw = match.group(1)
+    if chart == "helm":
+        assert redis_pw == ""
+    else:
+        assert re.fullmatch(r"[0-9a-f]{64}", redis_pw), "scale charts generate a sticky 64-hex password"
 
 
 @pytest.mark.skipif(not _helm_available(), reason="helm binary not available")
@@ -152,6 +162,12 @@ def test_seed_render_is_deterministic(chart):
         "modelSecrets.embedderApiKey=seed-embed",
         "--set",
         "security.existingSecret=operator-owned",
+        # P2-29 (2026-11-20): pin the redis password too — the scale charts
+        # intentionally generate a sticky one when unset (its offline-rotation
+        # guard is security.requirePinnedKeys; user-secret mode never invents
+        # material and stays deterministic unpinned).
+        "--set",
+        "redis.password=seed-pw",
     )
     assert _render_ok(chart, *args) == _render_ok(chart, *args)
 

@@ -10,7 +10,7 @@ from multimodal_rag.utils import bm25
 
 ROOT = pathlib.Path(".")
 GROUPS = {
-    "prose": ["README.md", "documentation/SCALE.md", "USAGE.md"],
+    "prose": ["README.md", "documentation/SCALE.md"],
     "code": [
         "src/multimodal_rag/vector_store.py",
         "src/multimodal_rag/rag_system.py",

@@ -42,12 +42,24 @@ spec:
           labels:
             app: {{ .Values.deployment.appName }}
         spec:
+          # P2-26 (2026-11-20 audit): pod-level PSA baseline — the app image
+          # ships USER 1000 (non-root); formalize it and add seccomp for
+          # admission enforcement.
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            fsGroup: 1000
+            seccompProfile:
+              type: RuntimeDefault
           automountServiceAccountToken: false
           # ── qdrant readiness gate (2026-10-17 incident; P2-8 2026-11-10) ──
           # A cron tick must NOT touch qdrant while the cluster is still
           # forming: after a cold STS restart a node can answer 503 for
           # minutes, and a read that lands on an orphaned shard panics the
-          # leader (min > max).  Wait for /readyz, bounded by
+          # leader (min > max).  Wait until EVERY peer answers /readyz (P2-25, 2026-11-20 audit: the headless Service with
+          # publishNotReadyAddresses=true resolves EVERY pod - ready or not - so a single urlopen
+          # against the Service name samples ONE peer), bounded by
           # cronQdrantReadyTimeoutSeconds (default 1800 = 30 min); on
           # timeout this tick FAILS loudly (the next tick retries) rather
           # than hammering a half-joined cluster.  (Copied from the
@@ -60,19 +72,45 @@ spec:
                 - python
                 - -c
                 - |
-                  import sys, time, urllib.request
-                  url = "http://{{ .Values.deployment.name }}-qdrant:{{ .Values.qdrant.httpPort }}/readyz"
+                  import socket, sys, time, urllib.request
+                  host = "{{ .Values.deployment.name }}-qdrant"
+                  port = {{ .Values.qdrant.httpPort }}
                   budget = int("{{ .Values.cronQdrantReadyTimeoutSeconds | default 1800 }}")
                   deadline = time.time() + budget
-                  while True:
+
+                  def peer_ips():
+                      # P2-25 (2026-11-20 audit): the Service is headless with
+                      # publishNotReadyAddresses=true, so its DNS name answers
+                      # with EVERY pod IP - ready or not. A single urlopen
+                      # against it samples ONE random peer, so a half-joined
+                      # cluster passed with ~(ready/N) probability. Resolve
+                      # the whole membership; the loop below requires ALL of
+                      # them to answer /readyz before the tick proceeds.
                       try:
-                          with urllib.request.urlopen(url, timeout=5) as r:
-                              if r.status == 200:
-                                  print("qdrant /readyz OK"); sys.exit(0)
-                      except Exception:
-                          pass
+                          infos = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+                      except OSError:
+                          return []
+                      return sorted({i[4][0] for i in infos})
+
+                  while True:
+                      peers = peer_ips()
+                      if not peers:
+                          print("qdrant headless Service resolves no peer IPs yet")
+                      else:
+                          not_ready = []
+                          for ip in peers:
+                              literal = f"[{ip}]" if ":" in ip else ip
+                              try:
+                                  with urllib.request.urlopen(f"http://{literal}:{port}/readyz", timeout=5) as r:
+                                      if r.status != 200:
+                                          not_ready.append(ip)
+                              except Exception:
+                                  not_ready.append(ip)
+                          if not not_ready:
+                              print(f"qdrant /readyz OK for all {len(peers)} peer(s)"); sys.exit(0)
+                          print(f"qdrant /readyz: {len(peers) - len(not_ready)}/{len(peers)} peer(s) ready")
                       if time.time() >= deadline:
-                          print("qdrant not ready after " + str(budget) + "s - failing this tick (next tick retries)"); sys.exit(1)
+                          print(f"qdrant not FULLY ready after {budget}s - failing this tick (next tick retries)"); sys.exit(1)
                       time.sleep(10)
           # Never (not OnFailure): with OnFailure the job controller DELETES
           # the pod the moment backoffLimit is reached - the failed tick's

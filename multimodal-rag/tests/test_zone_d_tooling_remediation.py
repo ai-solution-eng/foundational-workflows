@@ -556,7 +556,7 @@ def test_filter_signals_memory_recall_failure_once(monkeypatch: pytest.MonkeyPat
 
 def test_deployment_flow_dot_lists_the_current_mcp_surface() -> None:
     """P3-11: the diagram advertised "9 tools" and two retired tool names."""
-    text = (REPO_ROOT / "documentation" / "deployment_flow.dot").read_text(encoding="utf-8")
+    text = (REPO_ROOT / "documentation" / "images" / "deployment_flow.dot").read_text(encoding="utf-8")
     mcp_lines = [line for line in text.splitlines() if "MCP [label=" in line]
     assert len(mcp_lines) == 1
     label = mcp_lines[0]

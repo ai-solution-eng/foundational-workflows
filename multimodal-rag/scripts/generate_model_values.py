@@ -16,17 +16,22 @@ the charts expect::
       embedderApiKey: "<jwt>"
       ...
 
-The API keys are taken from ``pcai_models.py`` and written into the
-``modelSecrets`` section by default.  Use ``--skip-secrets`` to leave them
-blank so the values file stays secret-free (keys belong in the Kubernetes
-Secret ``-model-keys`` anyway).
+By DEFAULT the ``modelSecrets`` section is emitted BLANK so the generated
+values file stays secret-free (P2-32, 2026-11-20 audit: the tool used to
+write the live JWTs into a values YAML by default, reconstituting the P0-7
+posture — key material belongs in the Kubernetes Secret ``-model-keys``,
+never in a values file).  Pass ``--include-secrets`` ONLY when you
+deliberately want the keys inline (e.g. piping straight into
+``kubectl create secret`` material staging) — the output then carries live
+credentials and must not be committed.  ``--skip-secrets`` is kept as a
+no-op back-compat alias for the (now default) blank behaviour.
 
 Usage::
 
-    python scripts/generate_model_values.py                  # defaults (deployed set)
+    python scripts/generate_model_values.py                  # secret-free (deployed set)
     python scripts/generate_model_values.py --list-models    # show candidates
-    python scripts/generate_model_values.py --vlm deepseek_v4_flash_280B --skip-secrets
-    python scripts/generate_model_values.py --out /tmp/models.yaml
+    python scripts/generate_model_values.py --vlm deepseek_v4_flash_280B
+    python scripts/generate_model_values.py --include-secrets --out /tmp/models.yaml
 """
 
 from __future__ import annotations
@@ -133,7 +138,11 @@ def build_values(opts: argparse.Namespace) -> dict[str, object]:
             entry["extra"] = {}
 
         models[role] = entry
-        secrets[secret_key] = "" if opts.skip_secrets else (getattr(obj, "api_key", "") or "")
+        # P2-32 (2026-11-20 audit): the DEFAULT is blank — live JWTs land in a
+        # values YAML only when the caller opts in with --include-secrets.
+        # (Previously the default embedded the keys and --skip-secrets was
+        # the safe path; that inverted the correct posture.)
+        secrets[secret_key] = (getattr(obj, "api_key", "") or "") if opts.include_secrets else ""
 
     return {"models": models, "modelSecrets": secrets}
 
@@ -144,7 +153,14 @@ def main() -> None:
         "--list-models", action="store_true", help="print the available model variables from pcai_models.py and exit"
     )
     parser.add_argument(
-        "--skip-secrets", action="store_true", help="emit blank modelSecrets (secrets live in the Kubernetes Secret)"
+        "--include-secrets",
+        action="store_true",
+        help="embed the live model API keys into modelSecrets (default: blank — treat the output as secret material and never commit it)",
+    )
+    parser.add_argument(
+        "--skip-secrets",
+        action="store_true",
+        help="deprecated no-op: blank modelSecrets is now the default (kept so older invocations keep working)",
     )
     parser.add_argument("--out", type=str, default="", help="write YAML to this file instead of stdout")
     for role in ROLES:

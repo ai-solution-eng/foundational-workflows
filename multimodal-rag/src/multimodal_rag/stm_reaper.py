@@ -9,10 +9,26 @@ password is SKIPPED and reported -- never bypassed (invariant 7).
 
 WHAT THIS MODULE MAY AND MAY NOT DO
 -----------------------------------
-It deletes POINTS.  It never deletes a dataset.  stm_lifetime exposes
-dataset_deletable() for the Phase 2 dataset lifecycle, and it is deliberately
-not called from here: PLAN section 5 gates dataset deletion behind the backup
-proof and the password decision, neither of which this module can assert.
+PHASE 1 (points): it deletes expired POINTS, every one re-checked through
+stm_lifetime.reap_decision before any delete.
+
+PHASE 2 (datasets, P1-5 audit 2026-11-20): after a clean point sweep it may
+delete the DATASET itself -- but only when ALL of these hold:
+  * stm_lifetime.dataset_deletable(meta): kind == "short_term" AND a valid,
+    set lifetime (a normal dataset is never deletable, whatever it carries);
+  * stm_lifetime.dataset_expired(meta, now): the dataset's own window is
+    PROVABLY over (created + lifetime < now) -- a non-expired dataset keeps
+    the never-delete-a-dataset invariant;
+  * the collection is PROVABLY empty (an exact Qdrant count of zero, probed
+    after the sweep, and only when the sweep neither truncated nor failed --
+    an unprovable count keeps the dataset);
+  * the manager exposes delete_dataset (the same storage-layer door the
+    operator surfaces use); any failure is recorded, never fatal.
+
+This is what un-locks a reaped session: the minted name is a pure function
+of the session_id, so a dataset that outlives its points means the next
+rent attempt for that session hits FileExistsError forever.  An expired,
+empty dataset is reclaimed so the session can re-rent.
 
 HOW THE SAFETY INVARIANTS LAND HERE (PLAN section 7)
 ----------------------------------------------------
@@ -118,6 +134,10 @@ class ReapResult:
     truncated: bool = False
     #: True when nothing was actually deleted (--dry-run).
     dry_run: bool = False
+    #: Phase 2 outcome for the DATASET itself (P1-5): "deleted" when the
+    #: expired+empty short_term dataset was removed, "would-delete" in a
+    #: dry run, None when the dataset was kept (the ordinary case).
+    dataset_delete: str | None = None
     #: Hard failures (scroll/delete).  These set the process exit code.
     errors: list[str] = field(default_factory=list)
     #: Soft notes (truncation, skip explanations).  Never fail the run.
@@ -139,6 +159,8 @@ class ReapResult:
             f"batches={self.batches}",
             f"truncated={self.truncated}",
         ]
+        if self.dataset_delete:
+            parts.append(f"dataset_delete={self.dataset_delete}")
         if self.dry_run:
             parts.append("dry_run=True")
         return " ".join(parts)
@@ -156,6 +178,7 @@ class ReapResult:
             "delete_failures": self.delete_failures,
             "batches": self.batches,
             "truncated": self.truncated,
+            "dataset_delete": self.dataset_delete,
             "dry_run": self.dry_run,
             "errors": list(self.errors),
             "notes": list(self.notes),
@@ -306,6 +329,24 @@ def _point_payload(point: Any) -> Any:
     return payload
 
 
+def _page_content_of(point: Any) -> str:
+    """The point's body text, for the BM25 df decrement (P2-18).
+
+    The sweep already scrolled with_payload=True, so the texts the operator
+    delete doors would re-retrieve are in hand; empty/missing bodies
+    contribute nothing downstream (the BM25 helper filters falsy texts,
+    matching the ingest side's skip-empty rule).
+    """
+    payload = getattr(point, "payload", None)
+    if payload is None and isinstance(point, Mapping):
+        payload = point.get("payload")
+    if isinstance(payload, Mapping):
+        body = payload.get("page_content")
+        if isinstance(body, str):
+            return body
+    return ""
+
+
 def _dataset_names(dm: Any) -> list[str]:
     """Every dataset name the manager knows about, in listing order.
 
@@ -389,24 +430,84 @@ def _deadline_passed(deadline: float | None) -> bool:
     return deadline is not None and time.monotonic() >= deadline
 
 
-def _delete_batch(client: Any, collection: str, ids: Sequence[Any], result: ReapResult, *, dry_run: bool) -> None:
-    """Delete one batch.  NEVER raises (invariant 5).
+def _bookkeep_after_delete(
+    dm: Any,
+    client: Any,
+    collection: str,
+    ids: Sequence[Any],
+    texts: Sequence[str],
+    result: ReapResult,
+) -> None:
+    """Run the SAME three bookkeeping steps the operator delete doors run.
+
+    P2-18 (audit 2026-11-20): the reaper was a fourth delete door that
+    skipped all of the bookkeeping, so every automatic reap drove the BM25
+    n_docs/df drift (P1-10) on the store, left meta document_count stale, and
+    leaked late-interaction sidecar points unboundedly.  The doors are:
+
+    * ``_forget_bm25_texts`` — the engine inside
+      ``DatasetManager.forget_bm25_documents``; the reaper already holds the
+      scrolled payloads, so the texts are decremented from the sweep itself
+      instead of re-retrieving them,
+    * ``_decrement_count`` — the meta document_count counter,
+    * ``delete_late_sidecar_points`` — the '<collection>__late' mirror.
+
+    All three are STRICTLY best-effort (a failure costs freshness or disk,
+    never correctness and never the sweep), so each is wrapped and recorded
+    as a note, never raised.
+    """
+    try:
+        dm._forget_bm25_texts(result.dataset, list(texts))
+    except Exception as exc:
+        result.notes.append(f"{result.dataset}: BM25 df decrement failed: {exc!r}")
+        logger.warning("[%s] %s: BM25 df decrement failed", REAPER_NAME, result.dataset, exc_info=True)
+    try:
+        dm._decrement_count(result.dataset, len(ids))
+    except Exception as exc:
+        result.notes.append(f"{result.dataset}: document_count decrement failed: {exc!r}")
+        logger.warning("[%s] %s: document_count decrement failed", REAPER_NAME, result.dataset, exc_info=True)
+    try:
+        from multimodal_rag import late_interaction as late_lane
+
+        late_lane.delete_late_sidecar_points(client, collection, [str(pid) for pid in ids])
+    except Exception as exc:
+        result.notes.append(f"{result.dataset}: late sidecar cleanup failed: {exc!r}")
+        logger.warning("[%s] %s: late sidecar cleanup failed", REAPER_NAME, result.dataset, exc_info=True)
+
+
+def _delete_batch(
+    dm: Any,
+    client: Any,
+    collection: str,
+    doomed: Sequence[tuple[Any, str]],
+    result: ReapResult,
+    *,
+    dry_run: bool,
+) -> None:
+    """Delete one batch of (point_id, page_content) pairs.  NEVER raises (invariant 5).
 
     A failed batch is recorded and the caller keeps going: the points stay in
-    the store and the next sweep retries them.
+    the store and the next sweep retries them.  Bookkeeping runs only after a
+    SUCCESSFUL delete, and the BM25 texts come from the sweep's own scroll
+    payloads — deleting first (instead of the interactive doors'
+    forget-first) is deliberate here: this door RETRIES automatically every
+    tick, and a forget-before-delete followed by a failed delete would
+    re-decrement the same surviving points on every retry (P1-10 drift,
+    amplified).
     """
-    if not ids:
+    if not doomed:
         return
     if dry_run:
-        result.reaped += len(ids)
+        result.reaped += len(doomed)
         return
     from qdrant_client.models import PointIdsList
 
+    ids = [pid for pid, _text in doomed]
     result.delete_attempts += 1
     try:
         client.delete(
             collection_name=collection,
-            points_selector=PointIdsList(points=list(ids)),
+            points_selector=PointIdsList(points=ids),
             wait=True,
         )
     except Exception as exc:
@@ -415,6 +516,66 @@ def _delete_batch(client: Any, collection: str, ids: Sequence[Any], result: Reap
         logger.warning("[%s] %s: delete of %d point(s) failed: %s", REAPER_NAME, result.dataset, len(ids), exc)
         return
     result.reaped += len(ids)
+    _bookkeep_after_delete(dm, client, collection, ids, [text for _pid, text in doomed], result)
+
+
+def _maybe_delete_dataset(
+    dm: Any,
+    name: str,
+    meta: Mapping[str, Any],
+    client: Any,
+    collection: str,
+    result: ReapResult,
+    now_ts: int,
+    *,
+    dry_run: bool,
+) -> None:
+    """Phase 2 (P1-5): reclaim a short_term dataset whose window is provably over.
+
+    Every precondition is fail-closed; anything unprovable keeps the dataset:
+    not short_term, no set lifetime, not expired, a truncated/failed sweep,
+    an unprovable point count, a manager without delete_dataset.  A dataset
+    that IS provably expired and empty is deleted through the same
+    ``delete_dataset`` door the operator surfaces use, so the session whose
+    name derives from this dataset can re-rent.
+    """
+    if not _lifetime.dataset_deletable(meta):
+        return
+    if not _lifetime.dataset_expired(meta, now_ts):
+        # The never-delete-a-dataset invariant for NON-expired datasets.
+        return
+    if result.truncated or result.errors or result.delete_failures:
+        result.notes.append(
+            f"{name}: dataset reclaim deferred (the sweep truncated or failed) -- re-checked next tick"
+        )
+        return
+    counter = getattr(client, "count", None)
+    if not callable(counter):
+        result.notes.append(f"{name}: dataset reclaim skipped (no point counter available) -- fail-closed")
+        return
+    try:
+        remaining = int(counter(collection_name=collection, exact=True).count)
+    except Exception as exc:
+        result.notes.append(f"{name}: dataset reclaim skipped (count probe failed: {exc!r}) -- fail-closed")
+        return
+    if remaining:
+        return  # still holds points; points-only sweep this tick
+    if dry_run:
+        result.dataset_delete = "would-delete"
+        result.notes.append(f"{name}: expired and empty -- dataset WOULD be deleted (dry run)")
+        return
+    deleter = getattr(dm, "delete_dataset", None)
+    if not callable(deleter):
+        result.notes.append(f"{name}: dataset reclaim skipped (manager cannot delete datasets) -- fail-closed")
+        return
+    try:
+        deleter(name)
+    except Exception as exc:
+        result.errors.append(f"dataset delete failed: {exc!r}")
+        logger.warning("[%s] %s: dataset delete failed", REAPER_NAME, name, exc_info=True)
+        return
+    result.dataset_delete = "deleted"
+    result.notes.append(f"{name}: expired and empty -- dataset deleted (Phase 2 reclaim, P1-5)")
 
 
 # ---------------------------------------------------------------------------
@@ -432,11 +593,14 @@ def reap_dataset(
     deadline: float | None = None,
     dry_run: bool = False,
 ) -> ReapResult:
-    """Reap expired POINTS from ONE dataset.  Phase 1: never deletes a dataset.
+    """Reap expired POINTS from ONE dataset (Phase 1), then -- and only when
+    the dataset itself is provably expired AND empty -- reclaim the dataset
+    (Phase 2, P1-5).
 
     Returns a ReapResult; never raises for data-shaped problems (a malformed
     point is counted and kept, a failed delete is recorded and the sweep
-    continues).
+    continues).  Every Phase 2 precondition is fail-closed: see
+    _maybe_delete_dataset.
     """
     now_ts = _require_now(now)
     result = ReapResult(dataset=str(name), dry_run=dry_run)
@@ -504,7 +668,7 @@ def reap_dataset(
         if not points:
             break
 
-        doomed: list[Any] = []
+        doomed: list[tuple[Any, str]] = []
         for point in points:
             result.scanned += 1
             payload = _point_payload(point)
@@ -518,14 +682,19 @@ def reap_dataset(
                 result.errors.append(f"point {_point_id(point)!r}: reap_decision raised {exc!r}")
                 continue
             if verdict.reap:
-                doomed.append(_point_id(point))
+                doomed.append(
+                    (
+                        _point_id(point),
+                        _page_content_of(point),
+                    )
+                )
             else:
                 result.kept += 1
                 if verdict.reason == "malformed-expires-at":
                     result.malformed += 1
                 logger.debug("[%s] %s: keep point %r (%s)", REAPER_NAME, name, _point_id(point), verdict.reason)
 
-        _delete_batch(client, collection, doomed, result, dry_run=dry_run)
+        _delete_batch(dm, client, collection, doomed, result, dry_run=dry_run)
 
         if offset is None:
             break
@@ -540,6 +709,8 @@ def reap_dataset(
 
     if result.malformed:
         result.notes.append(f"{name}: {result.malformed} point(s) with an unprovable expiry were KEPT (invariant 3)")
+
+    _maybe_delete_dataset(dm, name, meta, client, collection, result, now_ts, dry_run=dry_run)
     return result
 
 

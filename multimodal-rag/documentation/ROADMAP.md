@@ -6,7 +6,7 @@ Status: proposal, not committed scope. Authored 2026-08-31, after the v3.0.0 sec
 >
 > **Wave 2026-11-10 (beyond this list):** playbook memory (procedural), memory consolidation, agentic
 > iterative retrieval, per-dataset multi-vector late interaction, and a CI-gated faithfulness eval shipped as
-> opt-in features — see CHANGELOG.md and [PLAYBOOK-MEMORY.md](PLAYBOOK-MEMORY.md). Two items a deeper research
+> opt-in features — see CHANGELOG.md and [MEMORY.md](MEMORY.md) § 3. Two items a deeper research
 > pass considered and **withdrew** are recorded here so they are not re-proposed: swapping the embedder
 > (Qwen3-VL-Embedding-8B stays) and swapping the reranker (the 2B candidate loses ~5.9 nDCG, and the small
 > listwise model is text-only and CC BY-NC).

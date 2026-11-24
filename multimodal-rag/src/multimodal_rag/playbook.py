@@ -363,6 +363,31 @@ def format_recall(records: list[dict]) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _merge_counter_pair(old_pair: tuple[int, int], new_pair: tuple[int, int]) -> tuple[int, int]:
+    """Merge two (success, fail) histories without inventing one.
+
+    Playbook counters are MONOTONE per record, so a legitimate re-emission's
+    pair is always pointwise <= the stored one (a stale snapshot) or equal;
+    the pointwise max of a comparable pair is then exactly the real history
+    and stays idempotent under re-application.  When the two pairs are
+    INCOMPARABLE (e.g. stored 5/0 vs incoming 0/3) no run ever produced the
+    merged pair — max() per counter would fabricate a 5/3 record out of two
+    5/0 and 0/3 histories (P2-11, audit 2026-11-20) — so the pair with the
+    GREATER TOTAL evidence wins, and a tie goes to the stored record (in
+    supersession the stored counters are the authoritative history).
+    """
+    old_dominates = old_pair[0] >= new_pair[0] and old_pair[1] >= new_pair[1]
+    new_dominates = new_pair[0] >= old_pair[0] and new_pair[1] >= old_pair[1]
+    if new_dominates and not old_dominates:
+        return new_pair
+    if old_dominates:
+        # covers the equal pair too — byte-identical re-application
+        return old_pair
+    old_total = old_pair[0] + old_pair[1]
+    new_total = new_pair[0] + new_pair[1]
+    return old_pair if old_total >= new_total else new_pair
+
+
 def merge_counts(old: dict, new: dict) -> dict:
     """Lifecycle fields for a superseding playbook record: counters are inherited.
 
@@ -372,18 +397,26 @@ def merge_counts(old: dict, new: dict) -> dict:
     them — otherwise "this worked 6 times, failed once" is erased every time
     the distiller improves the wording.
 
-    ``max()`` per counter, deliberately: the inheritance is monotonic and
-    IDEMPOTENT.  Re-applying it (a retried write, a re-emitted playbook that
-    already carried inherited counts) cannot inflate the numbers, which a sum
-    would.  ``last_validated`` takes the later ISO-8601 value and ``last_note``
+    The counters merge as ONE pair, never max() per counter independently:
+    see :func:`_merge_counter_pair` (P2-11).  For every comparable history —
+    a fresh 0/0 emission, a stale snapshot, an equal re-application — the
+    result is identical to the old per-counter max(); only the impossible
+    fabricated pair is gone.  The merge is still IDEMPOTENT: re-applying it
+    (a retried write, a re-emitted playbook that already carried inherited
+    counts) cannot inflate the numbers, which a sum would.
+    ``last_validated`` takes the later ISO-8601 value and ``last_note``
     the newer record's note when it has one.  Keys with no value on either
     side are omitted, so the returned patch never nulls a stored field.
     """
     old = old if isinstance(old, dict) else {}
     new = new if isinstance(new, dict) else {}
+    merged_pair = _merge_counter_pair(
+        (_count(old.get("success_count")), _count(old.get("fail_count"))),
+        (_count(new.get("success_count")), _count(new.get("fail_count"))),
+    )
     patch: dict[str, Any] = {
-        "success_count": max(_count(old.get("success_count")), _count(new.get("success_count"))),
-        "fail_count": max(_count(old.get("fail_count")), _count(new.get("fail_count"))),
+        "success_count": merged_pair[0],
+        "fail_count": merged_pair[1],
     }
     validated = [
         str(value)
@@ -428,6 +461,10 @@ def record_from_payload(memory_id: str, payload: dict | None) -> dict:
         "last_validated",
         "last_note",
         "evidence_thread",
+        # B6 (2026-11-23): the gateway writes an evidence_ref naming the exact turn
+        # that produced the playbook. Without it here, recall_playbooks DROPS the
+        # field on the way out and the gateway never sees what it stored.
+        "evidence_ref",
         "memory_ts",
     ):
         value = meta.get(key)

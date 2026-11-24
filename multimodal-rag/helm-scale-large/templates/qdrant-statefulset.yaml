@@ -33,6 +33,25 @@ spec:
         hpe-ezua/type: vendor-service
         hpe-ezua/app: {{ .Chart.Name }}
     spec:
+      # P2-26 (2026-11-20 audit): pod-level seccomp for qdrant too. The
+      # runAsNonRoot half of the PSA baseline is OPT-IN here
+      # (qdrant.runAsNonRoot, default false): the official qdrant image has
+      # no USER directive (runs as root) and live data PVCs are root-owned —
+      # flipping it on an EXISTING deployment without a one-shot PVC
+      # ownership migration crash-loops qdrant on restart. Fresh installs
+      # with an empty PVC can enable it (uid/gid/fsGroup 1000 render with it,
+      # so a fresh PVC is group-writable).
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+        {{- if .Values.qdrant.runAsNonRoot }}
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        {{- else }}
+        runAsNonRoot: false
+        {{- end }}
       automountServiceAccountToken: false
       containers:
         - name: qdrant

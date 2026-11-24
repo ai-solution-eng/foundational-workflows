@@ -43,7 +43,10 @@ def _record(
         "text": text,
         "memory_ts": _iso(days_ago),
     }
-    if access_count:
+    # P0-1 (audit 2026-11-20): the archive gate requires a PRESENT counter, so
+    # every fixture record carries an explicit one (0 = counted, never
+    # accessed; an ABSENT counter now means "unknown" and never archives).
+    if access_count is not None:
         record["access_count"] = access_count
     record.update(extra)
     return record
@@ -159,7 +162,7 @@ def test_raw_qdrant_payload_shape_is_accepted():
     payload = {
         "memory_id": "raw",
         "page_content": "an old note stored as a qdrant payload",
-        "metadata": {"memory_kind": "note", "memory_ts": _iso(365)},
+        "metadata": {"memory_kind": "note", "memory_ts": _iso(365), "access_count": 0},
     }
     plan = _plan([payload])
     assert _ids(plan["archive"]) == ["raw"]
@@ -376,7 +379,10 @@ def consolidation_dm(monkeypatch):
     monkeypatch.setattr(mcp, "_resolve_memory_dataset", lambda name: name or "test-memory", raising=False)
     monkeypatch.setattr(mcp, "_resolve_memory_password", lambda pw: pw, raising=False)
     monkeypatch.delenv("MEMORY_DATASET", raising=False)
-    dm.points["old"] = {"page_content": "an old note", "metadata": {"memory_kind": "note", "memory_ts": _iso(365)}}
+    dm.points["old"] = {
+        "page_content": "an old note",
+        "metadata": {"memory_kind": "note", "memory_ts": _iso(365), "access_count": 0},
+    }
     dm.points["pb"] = {
         "page_content": "## Playbook",
         "metadata": {"memory_kind": "playbook", "memory_ts": _iso(365), "task_signature": "x"},

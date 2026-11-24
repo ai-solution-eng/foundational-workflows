@@ -2,7 +2,7 @@
 
 Deployment on PCAI is a **values** problem. The chart is packaged and imported into PCAI once; from then on the operator's only surface is the chart's values in the PCAI *Helm Values* editor. This guide states that contract, then the prerequisites that cannot be values (Secrets and cluster objects), then the values themselves, then import, upgrade and troubleshooting.
 
-<div align="center"><img src="./deployment_flow-1.png" width="900" alt="Deployment architecture: clients -> Istio gateway/oauth2-proxy -> API server + MCP sidecar + embed-batcher + Redis -> Qdrant cluster + PVC -> MLIS model endpoints, with security layers annotated"></div>
+<div align="center"><img src="./images/deployment_flow-1.png" width="900" alt="Deployment architecture: clients -> Istio gateway/oauth2-proxy -> API server + MCP sidecar + embed-batcher + Redis -> Qdrant cluster + PVC -> MLIS model endpoints, with security layers annotated"></div>
 
 > **Section map for older references.** The chart's `values.yaml` header comments and the example values files predate this restructure and cite section numbers: `§2` is now **§3 (Values)**, `§5b` is now **§3.5 (the identity stack)** and **§3.9 (deployment profiles)**, and `§7b` is now **§3.8 (S3, backups and watched sources)**. Everything they describe is unchanged.
 
@@ -201,9 +201,16 @@ One G2 edge caveat, observed live: the shared gateway chains SSO on **all** path
 |---|---|---|
 | `mcp.apiKeyClients` / `mcp.datasetAcls` | `''` / `''` | **D15** — per-user registry keys and their dataset ACLs (`name:key;name:key` / `name:ds1,ds2;name2:*`). **Since D26** the ACL accepts a per-dataset mode token (`name:ds1:ro,ds2:rw,ds3`; a bare token and the legacy form mean `rw`, so existing values need no migration): an `ro` dataset keeps every read surface and refuses every write surface. Key material — render only when set, and provide it from a Secret pipeline. A registry key with **no** ACL entry sees **no** datasets (fail-closed) |
 | `security.accessStore` | `true` (chart) / off (bare env) | **D16** — the `/access` checkbox model: registry keys select their own datasets (protected ones with the password, saved per identity under `/data/access`) and bind their ★ memory dataset. Effective access = operator ACL ∪ selections |
-| `security.accessDenySelect` / `security.memoryDefault` | `''` / `''` | **D16** ceiling and fallback: datasets that can never be self-selected; the deployment-wide fallback memory dataset for callers without a ★ binding. Rendered only when non-empty |
+| `security.accessDenySelect` / `security.memoryDefault` | `''` / `''` | **D16** ceiling, and an inert fallback: datasets that can never be self-selected; `memoryDefault` renders `RAG_MEMORY_DEFAULT` when set but NO resolver reads it — the real chain is the ★ binding → `MEMORY_DATASET` env → explicit argument, so set `MEMORY_DATASET` instead. Both rendered only when non-empty |
 | `security.datasetsCreateAllowed` | `true` | Whether ordinary identities may create datasets. A per-identity override on `/access` beats it in either direction |
 | `security.oidc.*` | `enabled: false` | **D21** — OIDC JWT as a second credential for the same registry identity: `issuer` (required when enabled), `audience` (`ua`), `identityClaim` (`preferred_username`), `jwksUrl` (empty = `<issuer>/protocol/openid-connect/certs`), `jwksRefreshSeconds`, `observedTtl`, `fetchTimeoutSeconds`, `clockSkewSeconds` |
+
+> **Prerequisite — the identity join is name-based (audit 2026-11-20, P3-7).**
+> `identityClaim` resolves the OIDC user to a registry identity **by name**
+> (`preferred_username` → the `name` in `RAG_API_KEY_CLIENTS`/`RAG_DATASET_ACLS`). That
+> join is only safe if the realm **forbids self-registration and self-service username
+> changes** — otherwise a user can claim another identity's name and inherit its ACLs.
+> Verify this in the realm's registration and profile policies before enabling D21.
 | `security.oidc.sso.*` | `enabled: false` | **D22** — browser SSO with the app as an OIDC **client**: `clientId`, `clientSecret` (key material — prefer `clientExistingSecret` + `clientExistingSecretKey`), `redirectUri` (`https://<endpoint>/oauth/oidc/callback`), `providerUrl` (the **in-cluster** Keycloak URL, plain HTTP — this sidesteps the platform-CA TLS gap; the external issuer is claim-compared only), `scopes`, `cookieName` (`pcai-sso`), `cookieMaxAgeSeconds`, `cookieSecure` |
 | `security.ssoGate` | `false` | **D23** — the identity-gated unified frontend (§3.5 step 3) |
 | `security.accessSelfMint` | `false` | **D25** — SSO self-mint (§3.5 step 4) |

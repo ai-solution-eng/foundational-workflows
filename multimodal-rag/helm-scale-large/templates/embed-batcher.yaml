@@ -30,6 +30,16 @@ spec:
         hpe-ezua/type: vendor-service
         hpe-ezua/app: {{ .Chart.Name }}
     spec:
+      # P2-26 (2026-11-20 audit): pod-level PSA baseline — the app image
+      # ships USER 1000 (non-root); formalize it and add seccomp for
+      # admission enforcement.
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
       automountServiceAccountToken: false
       containers:
         - name: embed-batcher

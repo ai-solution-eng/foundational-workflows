@@ -346,6 +346,9 @@ def test_require_pinned_keys_passes_with_pinned_values(chart: str) -> None:
         "security.apiKey=test-key-material",
         "--set",
         "security.mediaTokenSecret=test-token-material",
+        # P2-29 (2026-11-20): the guard now also covers REDIS_PASSWORD — pin it.
+        "--set",
+        "redis.password=test-redis-pw",
     )
 
 
@@ -374,6 +377,10 @@ def test_pinned_rest_keys_render_byte_identical(chart: str) -> None:
         "backups.enabled=false",
         "--set",
         "watchedSources.enabled=false",
+        # P2-29 (2026-11-20): REDIS_PASSWORD is generated per-render in the
+        # scale charts when unset — pin it to keep "no other random source" true.
+        "--set",
+        "redis.password=test-redis-pw",
     )
     a = _render_ok(chart, *args)
     b = _render_ok(chart, *args)

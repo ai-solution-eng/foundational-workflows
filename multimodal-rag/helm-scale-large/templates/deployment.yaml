@@ -39,10 +39,17 @@ spec:
         hpe-ezua/type: vendor-service
         hpe-ezua/app: {{ .Chart.Name }}
     spec:
+      # P2-26 (2026-11-20 audit): pod-level PSA baseline — seccompProfile +
+      # runAsNonRoot at POD level. Both long-running containers already ran
+      # non-root (image USER 1000); this makes it admission-enforced instead
+      # of image-honored.
       securityContext:
+        runAsNonRoot: true
         runAsUser: 1000
         runAsGroup: 1000
         fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
       initContainers:
         - name: fix-pvc-permissions
           # PINNED (audit 2026-10-16): busybox:latest is unpinned mutable
@@ -50,7 +57,16 @@ spec:
           # chown walk from bursting node memory on large NFS trees.
           image: "{{ .Values.initContainer.busybox.repository }}:{{ .Values.initContainer.busybox.tag }}{{ if .Values.initContainer.busybox.digest }}@{{ .Values.initContainer.busybox.digest }}{{ end }}"
           imagePullPolicy: IfNotPresent
+          # P2-26 (2026-11-20 audit): deliberate, DOCUMENTED exception to the
+          # pod-level runAsNonRoot baseline — the chown walk needs uid 0 to fix
+          # foreign-owned files on the shared NFS PVC (container-level
+          # runAsNonRoot: false overrides the pod default). A PSA=restricted
+          # namespace still REJECTS this init container; replacing the walk
+          # with an fsGroup-only ownership model (or a pre-provisioned PVC) is
+          # the path to full restricted compliance. Every other container in
+          # every chart is non-root.
           securityContext:
+            runAsNonRoot: false
             runAsUser: 0
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

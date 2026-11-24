@@ -455,6 +455,20 @@ def resolve_presented(presented: list, presenters: "list | None" = None) -> "Ide
     admins = admin_keys()
     if admins and _match(presented, admins):
         return Identity(kind="admin", name=None, datasets=None)
+    # P2-1 (audit 2026-11-20): the explicit candidates are resolved BEFORE
+    # the proxy identity — the D24 block used to run first, so a
+    # proxy-identity NAME silently overrode a resolvable Authorization-borne
+    # registry key/JWT (bearer only -> bob, bearer+proxy -> alice), exactly
+    # the precedence its own docstring below forbids.  The proxy name is
+    # also excluded from the explicit candidate list: it is an identity NAME,
+    # never a key, and must not key-match by accident.
+    if presenters is not None:
+        explicit = [k for k, via in zip(presented, presenters) if via != "proxy-identity"]
+    else:
+        explicit = presented
+    resolved = _resolve_registry_only(explicit) or _resolve_jwt_candidates(explicit)
+    if resolved is not None:
+        return resolved
     # D24 (the Clearwing/DSH pattern): a "proxy-identity" candidate is the
     # ENFORCING proxy's injected identity NAME (not a secret) — it resolves
     # DIRECTLY to the registry identity by name (the caller cannot choose
@@ -471,7 +485,7 @@ def resolve_presented(presented: list, presenters: "list | None" = None) -> "Ide
             if not candidate:
                 continue
             return _client_identity_for(candidate)
-    return _resolve_registry_only(presented) or _resolve_jwt_candidates(presented)
+    return None
 
 
 def _resolve_jwt_candidates(candidates: list) -> "Identity | None":

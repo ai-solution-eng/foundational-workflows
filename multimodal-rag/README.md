@@ -1,14 +1,14 @@
 # Multimodal RAG
 
-An **MCP server, REST API and web frontend that ingest documents, images, video and audio into one joint multimodal vector index and retrieve over them** — shipped as three Helm charts for HPE Private Cloud AI: `rag-mcp-server` 6.3.2 (single replica, the default), `rag-mcp-scale-medium` 6.3.2 and `rag-mcp-scale-large` 6.3.2.
+An **MCP server, REST API and web frontend that ingest documents, images, video and audio into one joint multimodal vector index and retrieve over them** — shipped as three Helm charts for HPE Private Cloud AI: `rag-mcp-server` 6.4.0 (single replica, the default), `rag-mcp-scale-medium` 6.4.0 and `rag-mcp-scale-large` 6.4.0.
 
-<div align="center"><img src="./documentation/rag_system_flow-1.png" width="700" alt="RAG system flow: dataset building (top) feeding a shared vector store, queried by the query-time retrieval flow (bottom, left to right)"></div>
+<div align="center"><img src="./documentation/images/rag_system_flow-1.png" width="700" alt="RAG system flow: dataset building (top) feeding a shared vector store, queried by the query-time retrieval flow (bottom, left to right)"></div>
 
 ## What it is
 
 **RAG** (retrieval-augmented generation) means answering a question from documents you supply rather than from the model's training data: search a corpus for the passages that matter, put them in the prompt, generate. This package is the search-and-store half of that loop, plus the tool surface an LLM agent uses to drive it.
 
-It is an **MCP server** — a Model Context Protocol endpoint, i.e. a standard way to expose tools to an LLM agent — with 25 tools (search, federated search, dataset and document management, long-term memory, short-term session datasets, media inspection). The same process group also serves a **REST API** (40 endpoints), an **HTML frontend**, and an **Open WebUI filter**.
+It is an **MCP server** — a Model Context Protocol endpoint, i.e. a standard way to expose tools to an LLM agent — with 25 tools (search, federated search, dataset and document management, long-term memory, procedural memory, short-term session datasets, media inspection). The same process group also serves a **REST API** (56 routes), an **HTML frontend**, and an **Open WebUI filter**.
 
 The word *multimodal* is load-bearing: text, images, video and audio are embedded into **one vector space** by a single model (Qwen3-VL-Embedding-8B), so a screenshot can be found by a text query and a paragraph can be found by an image. Audio is the exception — it is transcribed to text before embedding, because the embedder has no audio tower.
 
@@ -21,7 +21,7 @@ The deployment is one pod with two containers (REST API + web UI on port 8000, M
 - **Your corpus is not text.** Scanned PDFs with charts, screenshots, screen recordings, call audio. Most RAG stacks flatten all of that to text and lose the page. This one keeps a three-tier media schema (raw file, display copy, model-ready copy) and embeds the media itself, so the answer can return the frame that proves it.
 - **You cannot search media with words, or text with pictures.** Captions are the usual workaround and they are lossy. Here every PDF gets a text-only *twin* and every image/video gets a caption twin, so the same document is reachable through both the pixel embedding and the words a human would use.
 - **Dense similarity is weakest exactly where a technical corpus is densest** — error codes, function names, JSON keys, version strings. Every new collection therefore carries a BM25 sparse lane beside the dense vector, fused server-side with RRF in one Qdrant round-trip.
-- **An agent that cannot remember repeats its mistakes.** The package is also the memory backend for opencode and Open WebUI: per-user long-term memory, plus **procedural** memory (a reusable playbook with an outcome inferred from trace signals, ranked by empirical success rate rather than by the model's opinion of itself).
+- **An agent that cannot remember repeats its mistakes.** The package is also the memory backend for the PCAI LLM gateway's session distiller, opencode, Open WebUI and DSH: per-user long-term memory, plus **procedural** memory (a reusable playbook with an outcome inferred from trace signals, ranked by empirical success rate rather than by the model's opinion of itself).
 - **"The retrieval got worse" is not measurable.** A deterministic, offline faithfulness scorer with a committed golden set runs inside the normal test suite, so a retrieval or prompt change that degrades grounding fails a test instead of shipping.
 - **You cannot run `helm` on PCAI.** The charts are packaged for PCAI import; every site decision is a values key, and everything that cannot be a value is an explicit prerequisite — see [Prerequisites at a glance](#prerequisites-at-a-glance).
 
@@ -62,9 +62,10 @@ Each line carries the design decision, because the decision is the feature. Dept
 
 ### Memory
 
-- **Long-term memory** — a per-user, LLM-curated store behind `add_memory` / `search_memory`, with provenance metadata and supersede-in-place so a re-distilled session replaces its predecessor instead of appending. *Why:* memory that only ever grows degrades recall. See [MEMORY.md](documentation/MEMORY.md).
-- **Procedural memory (playbooks)** — the distiller's optional fifth section captures a procedure with a task signature and an outcome **inferred from trace signals, never self-assessed**; `recall_playbooks` ranks by smoothed success rate and returns conflicting playbooks side by side. *Why:* a model grading its own session is the failure mode the feature exists to avoid. See [PLAYBOOK-MEMORY.md](documentation/PLAYBOOK-MEMORY.md).
+- **Gateway-written memory (the preferred path)** — the PCAI LLM gateway's session distiller map-reduces a quiet conversation into a four-section summary (windows of 200k characters, at most 24 map calls, one reduce) and writes it to the caller's ★ dataset with the caller's own RAG key. A capability probe (`memory_status`) gates every run, so a key with no memory binding spends nothing. *Why:* one prompt, one taxonomy and one credential path replace a per-harness plugin. See [MEMORY.md](documentation/MEMORY.md) § 2 for the pipeline and the SSO → create dataset → mint key → `X-API-Key` chain.
+- **Procedural memory (playbooks)** — the distiller's optional fifth section captures a procedure with a task signature, ordered steps and an outcome **inferred from the tool trace, never self-assessed**. `recall_playbooks` ranks by smoothed success rate, labels records with no evidence, and returns conflicting procedures side by side; `record_playbook_outcome` increments the counter, and `consolidate_memories` runs the lifecycle pass. *Why:* the counter lets evidence accumulate across sessions, so a procedure that worked nine times outranks a plausible-looking one nobody tried. See [MEMORY.md](documentation/MEMORY.md) § 3.
 - **Memory consolidation** — an on-demand, dry-run-by-default decay/importance/contradiction pass. *Why:* archive only what is below the floor **and** never accessed **and** not a protected kind; contradictions are report-only, because a wrong merge is unrecoverable. See [FEATURES.md § Memory lifecycle](documentation/FEATURES.md#long-term-memory-procedural-memory-and-the-memory-lifecycle).
+- **Client-side writers (optional)** — an opencode session logger, an Open WebUI filter and a DSH host plugin write to the same ★ dataset when an agent's traffic does not pass through the gateway. See [MEMORY.md](documentation/MEMORY.md) § 4.
 - **Short-term memory** — a private, auto-expiring session dataset with a non-guessable name, passwordless so it stays reapable. *Why:* an agent swarm needs a scratchpad that cannot leak into the catalog. See [FEATURES.md § Short-Term Memory](documentation/FEATURES.md#short-term-memory-session-scoped-ephemeral-datasets-opt-in).
 
 ### Identity and access
@@ -84,7 +85,7 @@ Each line carries the design decision, because the decision is the feature. Dept
 - **Three chart sizes** — the decision is in [Which chart](#which-chart) below.
 - **Scheduled backups, watched-source sync, STM reaper** — each CronJob carries a Qdrant readiness gate and a pod that stays readable after failure.
 - **PodDisruptionBudgets and optional image digests** — a node drain cannot evict the whole serving tier or a Qdrant quorum.
-- **25 MCP tools / 40 REST endpoints / an HTML frontend / an Open WebUI filter** — see [MCP.md](documentation/MCP.md), [API.md](documentation/API.md), [openwebui_extension/README.md](openwebui_extension/README.md).
+- **25 MCP tools / 56 REST routes / an HTML frontend / an Open WebUI filter** — see [MCP.md](documentation/MCP.md), [API.md](documentation/API.md), [openwebui_extension/README.md](openwebui_extension/README.md).
 
 ## Which chart
 
@@ -105,7 +106,7 @@ The three charts share the same templates and the same values surface for everyt
 Deployment is a **values** problem: the chart is packaged and imported into PCAI once, and the operator's only surface afterwards is the chart's values in the PCAI *Helm Values* editor.
 
 1. **Create the platform Secret** you own, carrying both keys the containers refuse to start without (see [Prerequisites](#prerequisites-at-a-glance)).
-2. **Import** the packaged chart for the size you chose (`rag-mcp-server-6.3.2.tar.gz`, `rag-mcp-scale-medium-6.3.2.tar.gz` or `rag-mcp-scale-large-6.3.2.tar.gz`) into PCAI AI Essentials.
+2. **Import** the packaged chart for the size you chose (`rag-mcp-server-6.4.0.tar.gz`, `rag-mcp-scale-medium-6.4.0.tar.gz` or `rag-mcp-scale-large-6.4.0.tar.gz`) into PCAI AI Essentials.
 3. **Paste and edit the values**: pick a profile from `helm/values-examples/`, set `models.embedder.url` and the model API keys, set `ezua.virtualService.endpoint`, point `security.existingSecret` at the Secret from step 1.
 4. **Apply.** PCAI substitutes the domain placeholder, creates the namespace objects, and installs the release.
 5. **Verify**: the release reaches Ready, `/healthz` answers `{"status":"ok"}`, and the VirtualService endpoint serves the UI behind the gateway's auth.
@@ -154,8 +155,7 @@ Everything here is either a Secret you create or a cluster object that must alre
 | [documentation/CONFIGURATION.md](documentation/CONFIGURATION.md) | What is this knob, what is its default, and what does changing it do? The complete environment/values reference. |
 | [documentation/MCP.md](documentation/MCP.md) | How do I connect an MCP client, and what do the 25 tools do? |
 | [documentation/API.md](documentation/API.md) | How do I drive it over REST? Endpoint reference with `curl` and Python. |
-| [documentation/MEMORY.md](documentation/MEMORY.md) | How does long-term memory work, and how do I set it up per client? |
-| [documentation/PLAYBOOK-MEMORY.md](documentation/PLAYBOOK-MEMORY.md) | How does procedural memory work end to end? |
+| [documentation/MEMORY.md](documentation/MEMORY.md) | How is long-term memory written (the gateway distiller, the credential chain), and how do the client-side writers fit? Procedural memory is § 3. |
 | [documentation/SCALE.md](documentation/SCALE.md) | Which chart size, and what does each scaling layer cost? |
 | [documentation/FAITHFULNESS-EVAL.md](documentation/FAITHFULNESS-EVAL.md) | How is answer grounding measured and gated? |
 | [documentation/VERIFICATION.md](documentation/VERIFICATION.md) | How do I prove a deployment actually works? |
@@ -163,7 +163,9 @@ Everything here is either a Secret you create or a cluster object that must alre
 | [documentation/ROADMAP.md](documentation/ROADMAP.md) | What is deliberately not built yet? |
 | [documentation/AGENTS.md](documentation/AGENTS.md) | What memory behaviour should an agent adopt? |
 | [documentation/DEVELOPMENT_NOTES.md](documentation/DEVELOPMENT_NOTES.md) | Model validation, pipeline debugging, why a design was chosen. |
-| [documentation/AUDIT-2026-11-10.md](documentation/AUDIT-2026-11-10.md) | What did the last audit find? (history, not current truth) |
+| [documentation/CHANGELOG.md](documentation/CHANGELOG.md) | What shipped when, and which decision ruled it? |
+| [documentation/Audits/AUDIT-2026-11-10.md](documentation/Audits/AUDIT-2026-11-10.md) | What did the last audit find? (history, not current truth) |
+| [documentation/harness_memory_features/](documentation/harness_memory_features/) | What client-side memory glue ships (opencode plugins + MCP config, DSH host plugin)? |
 | [helm/ROTATION.md](helm/ROTATION.md) | How do I rotate a key without breaking signed media URLs? |
 | [helm/local/README.md](helm/local/README.md) | Where do real site values live, and what must never be committed? |
 | [helm/values-examples/README.md](helm/values-examples/README.md) | Which paste-ready profile do I start from? |

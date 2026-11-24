@@ -117,8 +117,9 @@ data:
   RAG_ACCESS_SELF_MINT: "true"
   {{- end }}
   {{- if .Values.security.memoryDefault }}
-  # Deployment-wide fallback memory dataset (used when a caller has no
-  # personal ★ binding and no client headers/env).
+  # Rendered when set, but the resolver does NOT read this today: the real
+  # chain is the X-Memory-Dataset header -> the caller's ★ binding ->
+  # MEMORY_DATASET env -> an explicit argument. Prefer MEMORY_DATASET.
   RAG_MEMORY_DEFAULT: {{ .Values.security.memoryDefault | quote }}
   {{- end }}
   # -- Scale tuning ----------------------------------------------------------

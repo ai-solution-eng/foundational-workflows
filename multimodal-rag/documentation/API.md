@@ -32,12 +32,12 @@ The API server also ships an interactive **Swagger UI** at `/docs` on the runnin
   `POST /api/access/mint-key` — body optional `{"rotate": true}`; returns the FULL key exactly once, `409` when a key already exists without `rotate`:
 
   ```json
-  {"status": "minted", "name": "andrew", "key": "rag-…full-key…",
+  {"status": "ok", "name": "andrew", "key": "Xk3vQ9mZ2pLr8sT1uW4yB6nA",
    "rotated": false, "created": "2026-10-02T16:00:00Z",
-   "message": "Copy this key now — it is shown only once."}
+   "message": "API key minted for 'andrew' — shown only once, copy it now."}
   ```
 
-  The whoami (`GET /api/oidc-session`) authenticated shape's `flags` gains `"self_mint": true|false`; the anonymous whoami shape stays exactly `{"authenticated": false}`.
+  Keys are `secrets.token_urlsafe(18)` — 128-bit, no prefix. The whoami (`GET /api/oidc-session`) authenticated shape's `flags` gains `"self_mint": true|false`; the anonymous whoami shape stays exactly `{"authenticated": false}`.
 
 ### The /access page
 
@@ -47,7 +47,7 @@ What the page does, per key:
 
 - **Dataset list** — `GET /api/datasets` renders exactly the caller's view: ACL-filtered for registry keys (with an "n hidden by access policy" note), each row showing lock state (the `unlocked` flag reflects the caller's own unlock cache).
 - **Unlock with a TTL** — per-dataset unlock form calling `POST /api/datasets/{name}/unlock` (TTL options 30 min … 24 h, plus **No expiry (0)** when the deployment opts in via `RAG_UNLOCK_MAX_TTL=0`), and a **Lock** button (`POST /api/datasets/{name}/lock`) to revoke immediately.
-- **Memory-dataset star** — a per-dataset ★ stored in the browser (`localStorage['rag-memory-dataset']`) marking which dataset the user's MCP client should use for long-term memory. Client-side preference in this release (the server does not read it yet — see MCP.md); dataset passwords are never stored by the page.
+- **Memory-dataset star** — a per-dataset ★ marking which dataset the user's MCP client should use for long-term memory. With the access store on (chart default) it is a **server-side per-identity binding**: `POST /api/access/memory-dataset` stores it (shared PVC, 0600) and the MCP memory tools resolve dataset and password from it — it also surfaces as `flags.memory_dataset` on the whoami. `localStorage['rag-memory-dataset']` is only the store-off fallback; dataset passwords are never stored by the page. See MCP.md § 2 and MEMORY.md § 2.3.
 
 Because the unlock cache is keyed per-caller (D10/D15: a registry key resolves to the stable `key:<name>` identity), an unlock made on this page is visible only to the same key — use the *same* key in your MCP client for the page and the client to share unlock state on the REST surface. The MCP surface keeps its own in-process unlock cache (see MCP.md § notes).
 
@@ -321,7 +321,7 @@ curl -X POST "$BASE/api/datasets/$DATASET/search" \
 | `GET` | `/api/stats` | **D23** — read-only, identity-filtered stats for the Stats tab: dataset counts (`total` / `visible_to_you`), document count, storage bytes, model health, job state (`active_uploads` / `recent_failures`), `generated_at`. A user sees their own footprint (own + public datasets), an admin sees the deployment; never mutates anything |
 | `GET` | `/api/inspector/tools` | **D27** — MCP Inspector tab: MCP `tools/list` through the session credential; `{endpoint, session_credential, tools}` (`session_credential`: `api-key`/`bearer-token`/`forwarded-jwt`/`sso-jwt`/`none` — never the credential itself). Authenticated-only |
 | `POST` | `/api/inspector/call` | **D27** — invoke ONE MCP tool as the session: `{"name", "arguments"}` → `{"ok", "tool", "duration_ms", "result", "error"}`; tool-level failures (`isError`/JSON-RPC error) are 200 `ok:false`, transport failures are 502/504. Authenticated-only |
-| `POST` | `/api/short-term-memory` | **Short-term memory** (opt-in `shortTermMemory.enabled`) — create an ephemeral session dataset: `{"session_id": "…", "ttl_seconds"?: N, "name"?: "…"}`. Mints the non-guessable name `stm-<base32(hmac_sha256(salt, session_id))[:16]>` (explicit `name` overrides), `kind=short_term`, lifetime capped at `shortTermMemory.maxTtlHours`, granted to the creating identity only; NO password (reapable by design) and hidden from the catalog — the returned name is the only handle. Errors: 400 bad input / ttl above the cap, 409 name collision (the minted name is never echoed), 503 when `RAG_STM_NAME_SALT` is unset or the storage layer lacks lifetimes yet |
+| `POST` | `/api/short-term-memory` | **Short-term memory** (opt-in `shortTermMemory.enabled`, shipped by `helm-scale-large` only) — create an ephemeral session dataset: `{"session_id": "…", "ttl_seconds"?: N, "name"?: "…"}`. Mints the non-guessable name `stm-<base32(hmac_sha256(salt, session_id))[:16]>` (explicit `name` overrides), `kind=short_term`, lifetime capped at `shortTermMemory.maxTtlHours`, granted to the creating identity only; NO password (reapable by design) and hidden from the catalog — the returned name is the only handle. Errors: 400 bad input / ttl above the cap, 409 name collision (the minted name is never echoed), 503 when `RAG_STM_NAME_SALT` is unset or the storage layer lacks lifetimes yet |
 | `DELETE` | `/api/short-term-memory/{name}` | **Short-term memory** — explicit teardown. Owner-or-admin (D23) and refuses any dataset whose `kind != "short_term"` (409) — never a general dataset-deletion backdoor. A non-owner gets ONE generic 403 whether or not the dataset exists (no existence oracle); the specific 404 is reserved for vetted callers. A hand-set password is still demanded (no password bypass anywhere) |
 
 Full endpoint inventory: [FEATURES.md](FEATURES.md) § API Server.

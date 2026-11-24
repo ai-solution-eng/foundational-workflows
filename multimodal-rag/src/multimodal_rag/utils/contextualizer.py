@@ -492,6 +492,7 @@ async def annotate_media_merged(
 async def acontextualize_docs(
     docs: Sequence[str | dict[str, Any]],
     vlm: Any,
+    stats: dict[str, int] | None = None,
 ) -> list[str | dict[str, Any]]:
     """Prepend a ``[Document context]:`` line to every real-text chunk.
 
@@ -511,6 +512,18 @@ async def acontextualize_docs(
     * chunks of one document are called in order and share one stable
       preamble (prefix caching); the first chunk of each document completes
       before its siblings fan out under the concurrency semaphore.
+    * ``stats`` (optional out-param, P2-15 audit 2026-11-20): when a dict is
+      passed it is filled with the per-call coverage counts —
+      ``contextualized`` (chunks that got the marker line),
+      ``context_failed`` (real-text chunks whose LLM call raised),
+      ``context_empty`` (empty completions stored plain),
+      ``context_skipped`` (deliberately skipped dicts: media-only, memory,
+      twins) and ``context_eligible`` (= contextualized + failed + empty).
+      Filled whenever the contextualizer actually ran (``vlm`` is not None
+      and *docs* is non-empty); left untouched when the feature is off, so
+      a caller can distinguish "off" from "nothing survived".  The ingest
+      path aggregates these into an ingest warning whenever coverage is
+      not total, making a half-contextualised corpus detectable.
     """
     if vlm is None or not docs:
         return list(docs)
@@ -529,6 +542,11 @@ async def acontextualize_docs(
         d.pop(MERGED_CONTEXT_KEY, None)
         d[CONTEXTUALIZED_META_KEY] = False
         out[i] = d
+
+    # Per-call coverage counters (the ``stats`` out-param contract above).
+    n_contextualized = 0
+    n_failed = 0
+    n_empty = 0
 
     # ── 1. Split the batch into per-document runs (producer order) ─────────
     runs: list[list[int]] = []
@@ -553,6 +571,17 @@ async def acontextualize_docs(
         runs.append(current)
 
     if not runs:
+        # Nothing eligible: the skipped stamps above are the whole story.
+        if stats is not None:
+            stats.update(
+                {
+                    "contextualized": 0,
+                    "context_failed": 0,
+                    "context_empty": 0,
+                    "context_skipped": len(skipped),
+                    "context_eligible": 0,
+                }
+            )
         return out
 
     sem = _semaphore()
@@ -563,8 +592,14 @@ async def acontextualize_docs(
         assert isinstance(first, dict)  # _is_skipped guarantees dict
         preamble = doc_preamble(first)
         total = len(run)
+        # 1-based position of every index in this run, computed ONCE (P2-16,
+        # audit 2026-11-20: the per-chunk list-index scan this replaced is
+        # O(len(run)) per chunk — O(n²) per document — and was re-computed on
+        # every failure and empty-completion path below too).
+        position_of = {idx: pos for pos, idx in enumerate(run, start=1)}
 
         async def _contextualize_at(i: int, doc: dict[str, Any]) -> None:
+            nonlocal n_contextualized, n_failed, n_empty
             # Merged annotation already produced this chunk's context in the
             # same call that produced its caption (feature: merged
             # caption+context).  Consume it and drop the stash key so it never
@@ -576,12 +611,13 @@ async def acontextualize_docs(
                 d["text"] = f"{DOC_CONTEXT_MARKER} {precomputed.strip()}\n{doc.get('text') or ''}"
                 d[CONTEXTUALIZED_META_KEY] = True
                 out[i] = d
+                n_contextualized += 1
                 return
-            prompt = _build_user_prompt(preamble, doc.get("text") or "", (run.index(i) + 1, total))
+            prompt = _build_user_prompt(preamble, doc.get("text") or "", (position_of[i], total))
             try:
                 ctx = await _one_context(vlm, prompt, sem)
             except Exception as exc:
-                msg = f"Contextual context skipped ({_filename_of(doc)} chunk {run.index(i) + 1}/{total}): {exc}"
+                msg = f"Contextual context skipped ({_filename_of(doc)} chunk {position_of[i]}/{total}): {exc}"
                 logger.warning(msg)
                 from multimodal_rag.rag_system import _record_ingest_warning
 
@@ -590,6 +626,7 @@ async def acontextualize_docs(
                 d.pop(MERGED_CONTEXT_KEY, None)
                 d[CONTEXTUALIZED_META_KEY] = False
                 out[i] = d
+                n_failed += 1
                 return
             if not ctx:
                 # Empty completion — nothing to prepend, nothing to warn about
@@ -597,18 +634,20 @@ async def acontextualize_docs(
                 logger.verbose(  # type: ignore[attr-defined]
                     "Contextual context empty (%s chunk %d/%d) — storing plain chunk",
                     _filename_of(doc),
-                    run.index(i) + 1,
+                    position_of[i],
                     total,
                 )
                 d = dict(doc)
                 d.pop(MERGED_CONTEXT_KEY, None)
                 d[CONTEXTUALIZED_META_KEY] = False
                 out[i] = d
+                n_empty += 1
                 return
             d = dict(doc)
             d["text"] = f"{DOC_CONTEXT_MARKER} {ctx}\n{doc.get('text') or ''}"
             d[CONTEXTUALIZED_META_KEY] = True
             out[i] = d
+            n_contextualized += 1
 
         # First chunk strictly first: its response is what inserts the shared
         # `system + preamble` prefix into the serving engine's prefix cache,
@@ -622,6 +661,16 @@ async def acontextualize_docs(
                 return_exceptions=False,
             )
             del results
+    if stats is not None:
+        stats.update(
+            {
+                "contextualized": n_contextualized,
+                "context_failed": n_failed,
+                "context_empty": n_empty,
+                "context_skipped": len(skipped),
+                "context_eligible": n_contextualized + n_failed + n_empty,
+            }
+        )
     return out
 
 

@@ -7,7 +7,7 @@ pcai_llm, which does not exist in this repo — collecting it fails the whole ru
 
 Ignore the fixture tree here so "pytest integrations/pcai_llm_playbook/tests" works from the
 repo root. The real gateway suites are run against a patched /tmp copy of the actual checkout;
-see apply_playbook_patch.py --help and documentation/PLAYBOOK-MEMORY.md.
+see apply_playbook_patch.py --help and documentation/MEMORY.md § 3.
 """
 
 collect_ignore_glob = ["fixtures_gateway/*"]

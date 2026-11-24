@@ -831,13 +831,16 @@ def test_rest_proxy_identity_header_without_trust_is_not_proof(rest_client, monk
     assert r.status_code in (401, 403)
 
 
-def test_rest_proxy_name_mismatch_binds_the_proxy_name_not_the_jwt(rest_client, monkeypatch, jwks_server):
-    """The proof is PER-IDENTITY: an Authorization JWT for alice alongside a
-    trusted proxy header naming carol binds CAROL (the edge authentication is
-    the credential — resolve_presented's D24 path runs before the JWT
-    fall-through), with source proxy-identity.  The alice JWT is NOT proof
-    for the carol-bound request, so the mint (if any) could only ever touch
-    carol's own entry — never the JWT holder's."""
+def test_rest_explicit_jwt_outranks_the_proxy_name(rest_client, monkeypatch, jwks_server):
+    """P2-1 (audit 2026-11-20): an EXPLICIT credential outranks the proxy name.
+
+    resolve_presented's own contract calls the D24 proxy-identity candidate
+    "LOWEST precedence: any resolvable explicit credential above wins", but
+    the code returned the proxy name first — so a valid Authorization JWT (or
+    registry key) was silently discarded whenever a proxy header was present.
+    The explicit JWT now wins, and the proxy name is used only when no
+    explicit credential resolves (pinned separately by
+    test_rest_proxy_identity_source)."""
     key = _setup_key(jwks_server)
     _self_mint_on(monkeypatch)
     _proxy_on(monkeypatch)
@@ -848,9 +851,9 @@ def test_rest_proxy_name_mismatch_binds_the_proxy_name_not_the_jwt(rest_client, 
     )
     assert r.status_code == 200
     body = r.json()
-    assert body["identity"] == "carol" and body["source"] == "proxy-identity"
-    # The JWT holder's grants did not leak onto the proxy-bound identity.
-    assert body["datasets"] == []
+    assert body["identity"] == "alice" and body["source"] == "jwt"
+    # The explicit credential's own grants apply — never the proxy name's.
+    assert body["datasets"] == ["ds1"]
     # …and the JWT alone (no proxy header) still resolves alice with the JWT
     # proof — the mismatch binding above is the proxy header's doing.
     r2 = rest_client.get("/api/access/key", headers=_alice_headers(key))

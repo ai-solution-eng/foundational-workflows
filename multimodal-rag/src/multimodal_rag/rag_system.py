@@ -88,6 +88,33 @@ def _record_ingest_warning(msg: str) -> None:
         bucket.append(msg)
 
 
+def _record_contextual_coverage(stats: dict[str, int]) -> None:
+    """Surface per-ingest contextualisation coverage (audit 2026-11-20, P2-15).
+
+    acontextualize_docs fails OPEN per chunk (a VLM error stores the plain
+    chunk and moves on), so a mid-corpus outage silently produces a
+    half-contextualised dataset — and the ``[Document context]:`` line
+    changes both the dense vector and the BM25 terms, making that a real
+    retrieval-quality split, not a cosmetic one.  The aggregate counts for
+    THIS ingest call are recorded as one ingest warning whenever coverage is
+    not total, so the ingest result makes a partial corpus detectable.
+    Repair is re-ingest of the affected sources (or Recreate); resume of the
+    interrupted pass is deliberately out of scope.
+    """
+    eligible = int(stats.get("context_eligible", 0))
+    done = int(stats.get("contextualized", 0))
+    failed = int(stats.get("context_failed", 0))
+    empty = int(stats.get("context_empty", 0))
+    if eligible <= 0 or failed + empty <= 0:
+        return
+    _record_ingest_warning(
+        f"Contextualisation coverage: {done}/{eligible} eligible chunk(s) contextualized "
+        f"({failed} failed, {empty} empty completions) — this ingest is PARTIALLY "
+        "contextualized; re-ingest the affected source(s) or Recreate the dataset "
+        "to make coverage uniform."
+    )
+
+
 # ---------------------------------------------------------------------------
 # Federated multi-dataset search helpers (roadmap feature 8)
 # ---------------------------------------------------------------------------
@@ -289,8 +316,10 @@ def federated_score_kind(doc: Any) -> str:
     a bare non-dict payload).  Mirrors the labelling
     ``mcp_server._format_retrieval_result`` applies to the same docs.
     """
-    if isinstance(doc, dict) and doc.get("_score_kind") == "rrf":
-        return "rrf"
+    if isinstance(doc, dict):
+        kind = doc.get("_score_kind")
+        if kind in ("rrf", "maxsim"):
+            return str(kind)
     return "cosine"
 
 
@@ -386,7 +415,7 @@ async def _arerank_with(
             # caller's dicts (e.g. the `documents=` path passes the
             # caller's own objects through here).
             d = dict(d)
-            if d.get("_score_kind") == "rrf":
+            if d.get("_score_kind") in ("rrf", "maxsim"):
                 d["_retrieval_score"] = round(emb_score, 4)
             else:
                 d["_embedding_score"] = round(emb_score, 4)
@@ -695,6 +724,31 @@ def _preferred_media(doc: dict[str, Any]) -> dict[str, list[str]]:
         else:
             out[k] = _as_url_list(doc.get(k))
     return out
+
+
+# Document-listing payload policy (audit 2026-11-20, P2-22).  The tier-3
+# model-ready media refs (the image/video/audio data URLs inside a point's
+# metadata) can carry hundreds of KB of base64 PER POINT, so document
+# listings must neither transfer nor serialize them.  The tier-2
+# preprocessed_* file refs stay — they are small and are what retrieval-time
+# media surfacing prefers (_preferred_media).
+_LISTING_MEDIA_KEYS = ("image", "video", "audio")
+
+
+def _listing_payload_selector() -> Any:
+    """Qdrant ``with_payload`` selector that drops tier-3 media at the source."""
+    try:
+        from qdrant_client.models import PayloadSelectorExclude
+    except Exception:  # pragma: no cover - qdrant-client ships with the server client
+        return True
+    return PayloadSelectorExclude(exclude=[f"metadata.{k}" for k in _LISTING_MEDIA_KEYS])
+
+
+def _strip_listing_media(meta: dict[str, Any]) -> dict[str, Any]:
+    """Remove tier-3 media payloads from a listing metadata dict (in place)."""
+    for k in _LISTING_MEDIA_KEYS:
+        meta.pop(k, None)
+    return meta
 
 
 # -- Text-only twin gating -----------------------------------------------------
@@ -2381,15 +2435,27 @@ class MultimodalRAG:
             target_modalities=self._embed_modalities,
         )
 
-    def list_documents(self, limit: int = 50) -> list[tuple[str, dict[str, Any]]]:
+    def list_documents(
+        self, limit: int = 50, include_media: bool = False
+    ) -> list[tuple[str, dict[str, Any]]]:
         """Return stored documents for debugging.
 
-        Returns ``[(id, {"text": ..., "image": ..., ...}), ...]`` where the
-        dict is the reconstructed multimodal entry.
+        Returns ``[(id, {"text": ..., ...}), ...]`` where the dict is the
+        reconstructed multimodal entry.  Tier-3 media payloads (the
+        image/video/audio data URLs) are NOT included by default — listings
+        are metadata reads and shipping hundreds of KB of base64 per point
+        was finding P2-22.  Pass ``include_media=True`` for the old
+        full-payload shape.
         """
-        return sync_wrapper_safe(self.alist_documents, {"limit": limit})
+        return sync_wrapper_safe(
+            self.alist_documents,
+            {"limit": limit, "include_media": include_media},
+        )
 
-    async def alist_documents(self, limit: int = 50) -> list[tuple[str, dict[str, Any]]]:
+    async def alist_documents(
+        self, limit: int = 50, include_media: bool = False
+    ) -> list[tuple[str, dict[str, Any]]]:
+        """Async counterpart to :meth:`list_documents` (media excluded, P2-22)."""
         vs = self.vector_store
         assert vs is not None and not isinstance(vs, dict)
         if hasattr(vs, "store"):
@@ -2397,7 +2463,7 @@ class MultimodalRAG:
             out = []
             for doc_id, entry in list(vs.store.items())[:limit]:
                 doc: Document = entry["document"]
-                meta = dict(doc.metadata)
+                meta = dict(doc.metadata) if include_media else _strip_listing_media(dict(doc.metadata))
                 meta["text"] = doc.page_content
                 out.append((doc_id, meta))
             return out
@@ -2409,19 +2475,34 @@ class MultimodalRAG:
             # otherwise block the caller's event loop.
             records, _ = await asyncio.get_running_loop().run_in_executor(
                 _QDRANT_IO_POOL,
-                lambda: client.scroll(coll, limit=limit, with_payload=True, with_vectors=False),
+                # P2-22: the exclude selector keeps tier-3 media bytes off the
+                # wire entirely; the strip applied to the result below is the
+                # defensive remainder for a backend that ignores nested
+                # selectors.
+                lambda: client.scroll(
+                    coll,
+                    limit=limit,
+                    with_payload=True if include_media else _listing_payload_selector(),
+                    with_vectors=False,
+                ),
             )
             out = []
             for rec in records:
                 payload = rec.payload or {}
-                meta = dict(payload.get("metadata", {}))
+                meta = (
+                    dict(payload.get("metadata", {}))
+                    if include_media
+                    else _strip_listing_media(dict(payload.get("metadata", {})))
+                )
                 meta["text"] = payload.get("page_content", "")
                 out.append((str(rec.id), meta))
             return out
         except Exception as e:
             return [(f"error: {e}", {})]
 
-    async def alist_documents_page(self, limit: int = 50, cursor: str | None = None) -> dict[str, Any]:
+    async def alist_documents_page(
+        self, limit: int = 50, cursor: str | None = None, include_media: bool = False
+    ) -> dict[str, Any]:
         """Cursor-paginated counterpart to :meth:`alist_documents` (Wave-4).
 
         Returns ``{"documents": [(id, payload), ...], "next_cursor": str|None}``
@@ -2429,7 +2510,9 @@ class MultimodalRAG:
         page (``None`` when the collection is exhausted).  Qdrant's native
         scroll offset is the cursor, so deep pagination never re-reads the
         collection from the top the way repeated ``list_documents(limit)``
-        calls would.  Passing ``cursor=None`` starts a fresh listing.
+        calls would.  Passing ``cursor=None`` starts a fresh listing.  Like
+        :meth:`alist_documents`, tier-3 media payloads are excluded unless
+        ``include_media=True`` (P2-22).
         """
         vs = self.vector_store
         assert vs is not None and not isinstance(vs, dict)
@@ -2441,7 +2524,7 @@ class MultimodalRAG:
             out = []
             for doc_id, entry in page:
                 doc: Document = entry["document"]
-                meta = dict(doc.metadata)
+                meta = dict(doc.metadata) if include_media else _strip_listing_media(dict(doc.metadata))
                 meta["text"] = doc.page_content
                 out.append((doc_id, meta))
             nxt = start + limit
@@ -2452,7 +2535,13 @@ class MultimodalRAG:
             offset: Any = cursor if cursor else None
 
             def _scroll() -> tuple[list[Any], Any]:
-                return client.scroll(coll, limit=limit, offset=offset, with_payload=True, with_vectors=False)
+                return client.scroll(
+                    coll,
+                    limit=limit,
+                    offset=offset,
+                    with_payload=True if include_media else _listing_payload_selector(),
+                    with_vectors=False,
+                )
 
             records, next_offset = await asyncio.get_running_loop().run_in_executor(_QDRANT_IO_POOL, _scroll)
         except Exception as e:
@@ -2460,14 +2549,23 @@ class MultimodalRAG:
         out = []
         for rec in records:
             payload = rec.payload or {}
-            meta = dict(payload.get("metadata", {}))
+            meta = (
+                dict(payload.get("metadata", {}))
+                if include_media
+                else _strip_listing_media(dict(payload.get("metadata", {})))
+            )
             meta["text"] = payload.get("page_content", "")
             out.append((str(rec.id), meta))
         return {"documents": out, "next_cursor": str(next_offset) if next_offset is not None else None}
 
-    def list_documents_page(self, limit: int = 50, cursor: str | None = None) -> dict[str, Any]:
+    def list_documents_page(
+        self, limit: int = 50, cursor: str | None = None, include_media: bool = False
+    ) -> dict[str, Any]:
         """Sync wrapper around :meth:`alist_documents_page`."""
-        return sync_wrapper_safe(self.alist_documents_page, {"limit": limit, "cursor": cursor})
+        return sync_wrapper_safe(
+            self.alist_documents_page,
+            {"limit": limit, "cursor": cursor, "include_media": include_media},
+        )
 
     def add_to_vector_store(
         self,
@@ -2915,7 +3013,11 @@ class MultimodalRAG:
         # No VLM configured → identity pass-through (the module's gate).
         if self.contextualize and self.vlm is not None:
             t_ctx = time.monotonic()
-            processed = await contextualizer.acontextualize_docs(processed, self.vlm)
+            ctx_stats: dict[str, int] = {}
+            processed = await contextualizer.acontextualize_docs(processed, self.vlm, stats=ctx_stats)
+            # P2-15: a partial pass (VLM errors mid-corpus) must be detectable
+            # in the ingest result, not just per-chunk warnings.
+            _record_contextual_coverage(ctx_stats)
             logger.verbose(  # type: ignore[attr-defined]
                 "  %.2fs add_vs  — contextualize (%d docs)",
                 time.monotonic() - t_ctx,
@@ -3192,21 +3294,30 @@ class MultimodalRAG:
                     with _upsert_guard:
                         client.upsert(collection_name=coll, points=points, **kwargs)
 
-                await loop.run_in_executor(_QDRANT_IO_POOL, _upsert)
-
-                # ── 3c. Late-interaction sidecar (feature D) ────────────────
-                # The sidecar's container lives in vector_store, but the ONLY
-                # main-collection upsert in the codebase is the one directly
-                # above — so this is the one ingest hook it exposes, called
-                # with the SAME point ids (and the exact texts) the upsert just
-                # wrote, once per sub-batch.  It is a no-op unless the dataset's
-                # late-interaction state file is enabled (the helper reads that
-                # itself; there is deliberately no second gate here), and it is
-                # NOT wrapped in a try/except: an enabled dataset with no token
-                # embedder must FAIL the ingest (contract: fail closed) instead
-                # of silently storing points the late lane can never score.
-                # Offloaded like every other Qdrant-adjacent write on this path
-                # — token embedding and the sidecar upsert are both blocking.
+                # ── 3c. Late-interaction sidecar (feature D) — written BEFORE
+                # the main upsert (P1-8, audit 2026-11-20) ─────────────────
+                # The sidecar's container lives in vector_store; this is the
+                # one ingest hook it exposes, called with the SAME point ids
+                # (and the exact texts) the main upsert below writes, once per
+                # sub-batch.  The ORDER is the P1-8 fix: the retry wrapper
+                # around ingest re-runs the whole add on any non-
+                # LateInteractionUnavailable failure, and with the sidecar
+                # written AFTER the upsert, a transport blip / 413 / sidecar
+                # timeout left the main points stored while the retry
+                # dedup-skipped the identical content — reporting "complete,
+                # 0 chunks" with permanently late-blind points.  Written
+                # FIRST, a failed main upsert leaves only an orphan sidecar
+                # point — invisible to search and harmless — and the retry
+                # performs a full clean write.  It is a no-op unless the
+                # dataset's late-interaction state file is enabled (the
+                # helper reads that itself; there is deliberately no second
+                # gate here), and it is NOT wrapped in a try/except: an
+                # enabled dataset with no token embedder must FAIL the ingest
+                # (contract: fail closed) instead of silently storing points
+                # the late lane can never score — and fail closed now means
+                # nothing was written at all.  Offloaded like every other
+                # Qdrant-adjacent write on this path — token embedding and
+                # the sidecar upsert are both blocking.
                 _late_guard = _store_write_guard(vs)
 
                 def _write_late_sidecar() -> None:
@@ -3218,6 +3329,11 @@ class MultimodalRAG:
                         )
 
                 await loop.run_in_executor(_QDRANT_IO_POOL, _write_late_sidecar)
+
+                # Main upsert LAST (P1-8): the sidecar entries for these ids
+                # already exist, so a failure here can no longer strand
+                # late-blind points behind a "complete" ingest.
+                await loop.run_in_executor(_QDRANT_IO_POOL, _upsert)
 
             t_store_total += time.monotonic() - t2
             # sub_embs / sub_docs fall out of scope here — released before the
@@ -3519,7 +3635,10 @@ class MultimodalRAG:
         result.  A judge that is missing, raises, times out or returns garbage
         STOPS the loop and returns what was collected: never an exception, never
         a repeated-rewrite spin.  The trace's `stop_reason` records which case
-        happened.
+        happened.  A failure of the FIRST search itself propagates unchanged --
+        the same error the non-agentic path raises (the loop's documented
+        contract); only a failure of the loop machinery keeps the historical
+        `error_fallback` safety net of one plain pass.
         """
         common: dict[str, Any] = {
             "documents": documents,
@@ -3554,17 +3673,41 @@ class MultimodalRAG:
             self._attach_agentic_trace(results, trace)
             return results
 
+        first_search: dict[str, Any] = {"ran": False, "error": None}
+
         async def _search(effective: Any) -> list[tuple[Any, float]]:
-            if effective is query:
-                return await self._aretrieve_once(query, query_vector=query_vector, **common)
-            # A rewrite is a new text query: re-embed it rather than reusing the
-            # original query's vector.
-            rewritten = self._agentic_with_query_text(query, effective)
-            return await self._aretrieve_once(rewritten, query_vector=None, **common)
+            is_first = not first_search["ran"]
+            first_search["ran"] = True
+            try:
+                if effective is query:
+                    return await self._aretrieve_once(query, query_vector=query_vector, **common)
+                # A rewrite is a new text query: re-embed it rather than reusing the
+                # original query's vector.
+                rewritten = self._agentic_with_query_text(query, effective)
+                return await self._aretrieve_once(rewritten, query_vector=None, **common)
+            except Exception as exc:
+                if is_first:
+                    # P2-8 (audit 2026-11-20): the only exception
+                    # run_agentic_retrieval propagates is a failure of the FIRST
+                    # search, and its documented contract is that the caller
+                    # surfaces that error.  Remember it so the handler below
+                    # re-raises instead of swallowing it into a fallback that
+                    # would also re-issue the same failing search.
+                    first_search["error"] = exc
+                raise
 
         try:
             results, trace = await run_agentic_retrieval(query, _search, judge_fn, config)
         except Exception:
+            if first_search["error"] is not None:
+                # Documented contract (run_agentic_retrieval): "The only
+                # exception this function propagates is a failure of the FIRST
+                # search ... the caller's non-agentic behaviour is to surface
+                # that error."  Propagate it verbatim.
+                raise
+            # A failure of the loop machinery itself (never a search error --
+            # those fail open inside the loop) keeps the safety net: one plain
+            # single pass, recorded as error_fallback.
             logger.warning(
                 "Agentic retrieval failed -- falling back to a single retrieval pass",
                 exc_info=True,
@@ -4188,17 +4331,17 @@ class MultiModalRAGSystem:
             **self._agentic_kwargs(agentic, agentic_config),
         )
 
-    def list_documents(self, limit=50):
-        return self._rag.list_documents(limit)
+    def list_documents(self, limit=50, include_media: bool = False):
+        return self._rag.list_documents(limit, include_media=include_media)
 
-    async def alist_documents(self, limit=50):
-        return await self._rag.alist_documents(limit)
+    async def alist_documents(self, limit=50, include_media: bool = False):
+        return await self._rag.alist_documents(limit, include_media=include_media)
 
-    def list_documents_page(self, limit=50, cursor=None):
-        return self._rag.list_documents_page(limit=limit, cursor=cursor)
+    def list_documents_page(self, limit=50, cursor=None, include_media: bool = False):
+        return self._rag.list_documents_page(limit=limit, cursor=cursor, include_media=include_media)
 
-    async def alist_documents_page(self, limit=50, cursor=None):
-        return await self._rag.alist_documents_page(limit=limit, cursor=cursor)
+    async def alist_documents_page(self, limit=50, cursor=None, include_media: bool = False):
+        return await self._rag.alist_documents_page(limit=limit, cursor=cursor, include_media=include_media)
 
     # -- query routing (LLM decides if RAG is needed) -------------------------
 

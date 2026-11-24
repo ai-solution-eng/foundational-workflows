@@ -1,269 +1,605 @@
-# Long-term Memory — Setup & Operations Guide
+# Long-term memory
 
-Per-user long-term memory of past LLM interactions, backed by the Multimodal RAG server. Two clients are supported — **opencode** (MCP tools, LLM-curated) and **Open WebUI** (filter inlet/outlet, auto-recall + LLM-distilled writes).
+This package is the memory **backend**: a memory is an ordinary document in a RAG dataset,
+written with `add_memory` and read with `search_memory` — the same hybrid retrieval,
+reranking and postprocessing as any other dataset. Which dataset a call writes to is decided
+by the caller's identity (a server-side ★ binding, § 2.3), never by the prompt, so an agent
+never passes a dataset name or password.
 
-> **See also:** [MCP.md](MCP.md) for the MCP tool reference and connection configs; [FEATURES.md](FEATURES.md) § "MCP Server" for the server-side internals (`_MemoryHeaderMiddleware`, `_arun_retrieval`,
-> query-vector caching).
+The **preferred writer is the PCAI LLM gateway's session distiller** (§ 2): it map-reduces a
+quiet conversation into a structured summary, and optionally a reusable procedure, and writes
+them with the caller's own RAG key. Nothing is installed in the harness, and every agent that
+talks to the gateway is covered by the same pipeline. The harness-side writers — opencode,
+Open WebUI, DSH — still work and are documented in § 4; they are optional, and they are not
+needed for traffic that goes through the gateway.
 
----
+| Kind (`memory_kind`) | What one record is | Written by | Read with |
+|---|---|---|---|
+| `project-summary` | one distilled session: what was done, decisions, gotchas, how to proceed | gateway distiller (§ 2) | `search_memory` |
+| `decision`, `preference`, `gotcha`, `fact`, … | one durable fact in the model's own words | any client calling `add_memory` | `search_memory` |
+| `playbook` | one procedure with an inferred outcome and success/fail counters | gateway distiller's optional section (§ 3) | `recall_playbooks` |
+| `session_history` | a raw transcript (fallback path only) | a harness plugin, or the distiller's fallback | `search_memory`, `forget_session` |
 
-## 1. How it works
-
-Both clients write memories into password-protected RAG datasets (one Qdrant collection per user). On the opencode side memories come from two places: a `session-memory-logger` plugin that **automatically stores a structured history of each session** (prompts, responses, tool calls, file changes), plus the model's own `add_memory` calls for distilled decisions, preferences, and gotchas. Open WebUI
-stores memories via a separate distillation LLM. Raw transcripts are never stored verbatim — session histories are reconstructed into structured summaries.
-
-| | opencode | Open WebUI |
-|---|---|---|
-| **Write trigger** | Auto: `session-memory-logger` plugin writes a structured session history ~45s after the conversation goes quiet (flushed on exit) **and** the model calls `add_memory` for distilled notes | `outlet()` filter asks a distillation LLM after each reply |
-| **Recall trigger** | Model calls `search_memory` MCP tool (proactive, per `AGENTS.md`) | `inlet()` filter auto-searches at conversation start |
-| **Transport** | MCP (streamable-http, stateless) | REST API (direct HTTP from filter) |
-| **Dataset/password** | resolved server-side from the identity's ★ binding + saved selection (D16); legacy `{env:}` headers still supported | HMAC-derived from SSO `__user__` (or shared valve) |
-| **Provenance** | `source: "opencode:memory"` (stamped by the plugin) | `source: "openwebui:memory"` |
-
-Both paths land in the same Qdrant collection via `DatasetManager.add_documents`. Near-duplicates are auto-skipped at cosine ≥ `RAG_DEDUP_THRESHOLD` (default `0.995`).
-
----
-
-## 1b. Short-term memory (session datasets)
-
-Distinct from the long-term store above: **short-term memory** gives an agent session a private, auto-expiring dataset for scratch state — nothing is curated, nothing is shared, and the whole dataset disappears at end of life. Opt-in via chart `shortTermMemory.enabled: true` (requires `shortTermMemory.nameSalt` — treat it as key material).
-
-- **Create:** MCP `create_short_term_memory(session_id, ttl_seconds?, name?)` or `POST /api/short-term-memory`. The minted name (`stm-…`, derived non-guessably from the session id) is HIDDEN from every catalog listing — keep it; it is the only handle. Default lifetime 6h, hard cap 24h (`shortTermMemory.maxTtlHours`).
-- **Use:** the normal memory tools work once the dataset is named — `add_memory(text, dataset_name="stm-…")`, `search_dataset`, `dataset_add_documents`.
-- **End:** MCP `end_short_term_memory(dataset_name)` or `DELETE /api/short-term-memory/{name}` (creator or admin only).
-- **Expire:** the `stm-reaper` CronJob deletes expired POINTS every 15 min (Phase 1); datasets themselves are only removed by an explicit `end_*` call until the Phase-2 gate (`shortTermMemory.deleteDatasetsOnExpiry`) ships.
-
-Long-term memory is never written to a short-term dataset: the ★ binding resolves to a durable dataset, and STM datasets are passwordless + hidden, so they can never become someone's long-term store by accident.
----
-
-## 1c. Playbook memory (procedural memory)
-
-The store above holds episodic ("what we did") and semantic ("decisions", "gotchas") memory. **Playbook memory** is the third kind: a reusable *procedure*, labelled with the class of task it applies to and with evidence of whether it worked.
-
-A playbook is an ordinary memory document with `memory_kind: "playbook"` plus a structured payload — task_signature, applies_when, steps, failure_modes, outcome, playbook_key, success_count, fail_count, last_validated. It is produced by the gateway's session distiller (an OPTIONAL "## Playbook" section) and stored as a SEPARATE document from the session summary, so recall returns the procedure without the project context around it.
-
-**The label is inferred, not self-assessed.** The distiller's emission gate is enforced server-side: a session qualifies only with at least 4 tool calls, no budget marker, no denied-tool storm and no repeated identical call, and the stored `outcome` is derived from trace signals (any denied result, a repeated call, a budget marker, a bad tool-error ratio) with the model's own claim discarded. `outcome_source` is always `inferred`.
+The tools you will actually call:
 
 | Tool | What it does |
 |---|---|
-| `recall_playbooks(task, k=3)` | On-demand recall for a task class. Ranked by smoothed success rate (success+1)/(success+fail+2); an unproven playbook (0/0) sorts last and is labelled `evidence: unproven`. Conflicting playbooks for the same task signature are returned side by side with their counts — never collapsed. |
-| `record_playbook_outcome(memory_id, outcome)` | The write half of the decay loop: increments success/fail and stamps last_validated. A playbook that is recalled but never scored stays unproven forever. |
-| `consolidate_memories(dry_run=True)` | Plans decay scores, an archive set and contradiction pairs. Dry run writes nothing. Playbooks are a PROTECTED kind and are never auto-archived; contradictions are always report-only. |
+| `add_memory(text, metadata)` | write one memory (a client or an agent calls this) |
+| `search_memory(query, top_k=5)` | recall from your own store |
+| `recall_playbooks(task, k=3)` | recall procedures for a task class (§ 3.4) |
+| `record_playbook_outcome(memory_id, outcome)` | score a playbook you applied (§ 3.4) |
+| `consolidate_memories(dry_run=True)` | plan (or apply) the lifecycle pass (§ 3.5) |
+| `list_memories(limit=20, kind=…)` | list what is stored, newest first |
+| `delete_memory(memory_ids)` / `forget_session(session_id)` | remove records by id / one session's history |
+| `memory_status()` | report-only probe of your write capability (§ 1) |
+| `set_memory_dataset(dataset_name)` | bind the ★ from MCP instead of the web page |
 
-Supersession is keyed on `playbook_key` (sha256 of the normalized task signature), not on the session: re-emitting a playbook for the same task class replaces the old document and **inherits its counters**, so "worked 6 times, failed once" survives the rewrite. Counters merge with `max()`, so a replayed supersession can never inflate the evidence.
-
-Full reference (including the gateway overlay and why it ships as a patch): [PLAYBOOK-MEMORY.md](PLAYBOOK-MEMORY.md).
+All kinds share one dataset per identity. Every record carries `source`, `memory_kind`,
+`memory_ts`, `memory_tags` and `session_id` in its payload. `source` is whatever the
+writer declares — `gateway:distiller`, `opencode:memory`, `dsh:memory`,
+`openwebui:memory`, else `unknown:memory` — so a curation pass can tell where a memory
+came from without re-reading a transcript. Memories written before 2026-10-17 all carry
+`opencode:memory` regardless of the real writer (the server used to hardcode it); treat
+`source` on those as unknown.
 
 ---
 
-## 2. Setup — opencode
+## 1. What the store guarantees
 
-### One-time (cluster side)
-Create one password-protected dataset via the RAG HTML frontend (e.g. `andrew-memory`).
+- **One current record per (session, kind).** Re-writing a `session_history` or
+  `project-summary` for the same `session_id` deletes the previous chunks first, so a
+  re-distilled session replaces its predecessor instead of appending. Curated memories
+  without a `session_id` are never touched. (Before 2026-10-14, re-distilled summaries
+  appended; one curation pass found ~87 duplicate pairs.)
+- **Long records are chunked.** Text is split at `MEMORY_MAX_TOKENS` (default 8192, set on
+  the MCP container) and the provenance header is prepended to **every** chunk, so any
+  retrieved fragment is attributable (`memory_chunks` / `chunk_index` / `chunk_total` /
+  `memory_truncated`). Keep the value at or below the embedder's context window.
+- **Near-duplicates are skipped at ingest** at cosine ≥ `RAG_DEDUP_THRESHOLD` (default
+  0.995, read once when the DatasetManager is constructed — changing it needs a pod
+  restart). Raising it toward 0.998 keeps more distinct facts; lowering it to ~0.97
+  collapses more aggressively and starts merging facts that merely resemble each other.
+  The comparison is against every point in the collection, per chunk.
+- **Deletion is explicit.** `delete_memory` takes `memory_id` values from a prior
+  `search_memory` / `list_memories` result — there is no query-directed deletion, so an
+  agent can only remove what it has seen listed. A read-only grant (D26) refuses the delete.
+- **A write-capability probe exists for automated writers.** `memory_status()` reports
+  `{memory_available, dataset, writable, unlocked, detail}` for the current caller with no
+  side effects (no unlock-cache write, no password-throttle consumption, no dataset
+  mutation). `memory_available && writable` is what the gateway treats as "attached".
 
-> **The key-only path (D16 access store, chart default `security.accessStore: true`):** with
-> per-user identity auth (D21 JWT or D15/D17 registry keys) open the `/access`
-> page signed in as YOUR identity, select your memory dataset once (entering its password once —
-> it is saved server-side per identity), and ★ it. `add_memory` / `search_memory` then
-> resolve dataset + password from the ★ binding on every call — no env vars needed.
-> Resolution order (audit 2026-10-02 hardening): request header → the caller's ★ binding → `RAG_MEMORY_DEFAULT` → `MEMORY_DATASET`. An explicit `dataset_name` ARGUMENT is honoured only when it AGREES with that resolution (or when no binding exists — the headerless single-user path); a disagreeing argument is refused, so a prompt-injected `dataset_name` can never redirect memory writes to another identity's store.
+Short-term memory (a private, auto-expiring session dataset) is a different mechanism with
+its own lifecycle — see [FEATURES.md](FEATURES.md) § Short-Term Memory and
+[`stmem/README.md`](../stmem/README.md). It is not part of the long-term store described here.
 
-### Config
+---
 
-Use the single-connection config in [`opencode.jsonc`](opencode.jsonc) — one `rag` connection, bearer-authenticated (D21 JWT or a minted per-user key), all tools exposed, no secrets in headers. The memory dataset + password resolve server-side from the caller's ★ binding + saved selection. The legacy two-connection pattern (`rag-memory` with env headers / `rag-knowledge`) remains valid for key-unconfigured single-user deployments — see [MCP.md](MCP.md) § 3.2.
+## 2. The preferred path: the gateway session distiller
 
-### Env vars (export before launching opencode)
+### 2.1 The pipeline: capture → gate → map → reduce → write
 
-| Var | Required | Purpose |
-|---|---|---|
-| `MM_RAG_BEARER_TOKEN` | yes (keyed/OIDC deployments) | The caller's credential — a Keycloak UA access token (D21) or minted registry key. Rotate per session; never bake the value in. Also read by the session-memory-logger plugin (`RAG_MEMORY_BEARER_TOKEN` overrides for the plugin alone). |
-| `RAG_MEMORY_DATASET` | optional | Pins the memory dataset via the `X-Memory-Dataset` header (overrides the ★ binding). Unset = resolve from the /access ★ binding → `RAG_MEMORY_DEFAULT` → `MEMORY_DATASET`. |
-| `RAG_MEMORY_PASSWORD` | optional | Only needed with `RAG_MEMORY_DATASET` on deployments where the identity has no saved selection. Prefer the ★ binding — no secret in env. |
-| `RAG_INGRESS_TOKEN` | only via an auth-proxy ingress | Platform bearer token — only if an oauth2-proxy-style ingress sits in front (G2's plain Istio VirtualService does not check it). |
+1. **Capture.** The gateway's canonical conversation store is the substrate, and every
+   harness that uses the gateway feeds it: relayed agents are saved before the tool loop,
+   plain chat clients are captured on input and converge as they resend history.
+   `X-PCAI-Conversation: raw` opts a request out entirely, title-generation requests are
+   skipped, and a single-exchange row (fewer than 4 messages) is retired without a distill.
+2. **Wait for quiet.** A conversation becomes due when it has been idle for the debounce
+   window (default **5 min**, admin-tunable; there is no env key). The housekeeping loop runs
+   every **60 s** per pod and takes up to 20 rows per store, oldest first. A cross-replica
+   lease (**300 s**) stops two pods distilling the same row, and a per-pass budget (**120 s**,
+   first row never cut, later rows up to **900 s** each) bounds one sweep's share of the loop.
+3. **Probe the attachment.** Before spending a model token, the gateway calls
+   `memory_status` on the memory server **with the caller key's own headers**. The backend
+   answers about its own caller, so the gateway never guesses a dataset name. Cached per key
+   for **60 s**, probe timeout **10 s**. `attached = memory_available AND writable`
+   (`unlocked` is not required). Not attached → `200 {"ok": false, "inert": true}` and
+   nothing runs.
+4. **Map.** A transcript over **200,000 characters** is split on blank-line block boundaries
+   into windows and each window is compressed on its own call. The window is
+   `min(700_000, max(200_000, ceil(len / 23)))`, re-planned up to six times so the whole
+   transcript fits in **24 chunks** — coverage is never traded for a chunk count. Each map
+   call has a **700-token** budget. The rendered transcript truncates tool-call arguments at
+   400 characters and tool results at 600, and is capped at 8,000,000 characters.
+5. **Reduce.** One call reduces the map notes into the final document, output cap
+   **4096 tokens** (admin range 512–32768; the cap is headroom, not a target). Two guards
+   reject a partial document: a reply that hits the cap (`finish_reason: length`) is
+   refused whole, and a document missing any required section fails the completeness check.
+   Both leave the row due for the next sweep.
+6. **Write.** `add_memory` on the memory server with
+   `metadata: {kind: project-summary, session_id, source: gateway:distiller, prompt_version}`,
+   write timeout **30 s**. Before the write, a `search_memory` probe suppresses a
+   near-duplicate summary from a **different** session at 0.70 token containment (a
+   re-distill of the same session is allowed through). A body floor (`minDocChars`, chart
+   default 100) drops stub documents.
+7. **Playbook (optional).** When the trace carries tool data and the session qualifies, a
+   second document of kind `playbook` is written. The section is stripped from the summary
+   either way, so the summary stays the four-section contract. § 3 has the gate.
 
-### Agent behavior
-[`AGENTS.md`](AGENTS.md) tells the model:
-- **Recall** at the start of any non-trivial task and when the user references prior work.
-- **Write** after a non-trivial task only if something durable was learned.
-- Never mention the dataset name or password to the user.
+The document contract:
 
-For memory across all projects, copy the memory section of `AGENTS.md` into your global `~/.config/opencode/AGENTS.md`.
+    [MEMORY INDEX | project: <slug> | type: session-summary | topics: <a,b,c>]
+    ## What we did
+    ## Key decisions & rationale
+    ## Gotchas
+    ## How to proceed
 
-### Client-side plugins & tools (shipped in this repo)
+Target length is 250–600 words total. A conversation that continues after distillation is
+distilled again (canonical rows are due whenever the stored row changed; the conversations
+store drops its marker on a new message), and supersede-in-place keeps one current summary
+per session.
 
-`documentation/opencode-memory/` ships the opencode-side glue for automatic memory as **templates** — they are not auto-loaded, so a clone of this repo won't change your opencode until you install them. They are no-ops until `RAG_MEMORY_DATASET` is exported:
+### 2.2 Setup: SSO → memory dataset → key → `X-API-Key`
 
-| File | What it does |
+Five steps across two deployments. Steps 1–3 are on the RAG server, step 4 is on the
+gateway, step 5 is the operator switch.
+
+**0. Preconditions.**
+
+| Where | Setting | Default | Why |
+|---|---|---|---|
+| RAG chart | `security.accessStore` | `true` | the ★ binding and the key registry live here |
+| RAG chart | `security.accessSelfMint` | `false` | self-service key minting; opt-in since the 2026-10-16 remediation |
+| RAG chart | `oidc.enabled` or `security.trustProxyIdentity` | off | self-mint needs an SSO proof of identity |
+| RAG chart | `security.datasetsCreateAllowed` | `true` | the one-click "Create memory dataset" button creates a dataset |
+| Gateway chart | `settings.memory.distiller.enabled` | `false` | when false the distill routes are unmounted (404) |
+| Gateway chart | `PCAI_LLM_SECRETS_MASTER_KEY` | — | per-key credential writes 503 without it |
+
+**1. Create the memory dataset, signed in as yourself.** On the RAG homepage, when your
+identity has no memory binding, a panel offers **Create memory dataset**. The button runs a
+retryable four-step flow — `POST /api/datasets` (a 409 "exists" counts as done),
+`POST /api/datasets/{name}/select`, `POST /api/access/memory-dataset {"dataset": name}`,
+then a whoami refresh — so **the ★ is automatic**. The suggested name is
+`<your-identity>-memory`.
+
+The manual route is the same three states by hand: create the dataset (give it a password if
+you want one), select it on `/access` (a protected dataset's password is entered once and
+saved per identity), then click ☆ on its row. Only one dataset holds the ★ at a time, and
+it must be **writable**: a read-only grant is refused with *"bind a dataset you can write"*
+(D26). `POST /api/access/memory-dataset {}` clears the binding; clearing always works.
+
+**2. Mint your key.** `/access` → **Your API key** → **Mint**
+(`POST /api/access/mint-key`, optional body `{"rotate": true}`). The response is the only
+time the full key is returned; every later read returns a masked view, even to its owner.
+
+| Refusal | Meaning |
 |---|---|
-| `documentation/opencode-memory/plugins/session-memory-logger.ts` | Watches each session and writes a structured history (`kind: "session_history"`) to the memory dataset — prompts, responses, tool calls, and file changes — ~45s after the conversation goes quiet, and flushes anything pending when opencode exits. |
-| `documentation/opencode-memory/plugins/memory-provenance.ts` | Auto-attaches git + session provenance (HEAD before/after, branch, repo, diff stat, session id) to every `add_memory` call. |
-| `documentation/opencode-memory/tools/session-id.ts` | Exposes a `session-id` tool the model can call to get the current session id for tagging memories. |
+| 409 *"SSO self-mint is not enabled on this deployment"* | `security.accessSelfMint` is off |
+| 403 *"Key minting is not a power an API key carries"* | you are signed in with a key, not SSO — a key can never mint a key |
+| 403 for an admin | admins mint through the admin panel (D17), not self-service |
 
-Install them into your global opencode config to get automatic memory in **every** project:
+No SSO on the deployment? An admin mints for you on `/access` → admin panel → *Mint key…*,
+with the same storage and semantics. Minting never changes grants: the key carries exactly
+your current access (operator ACLs ∪ your selections).
 
-```bash
-mkdir -p ~/.config/opencode/plugins ~/.config/opencode/tools
-cp documentation/opencode-memory/plugins/*.ts ~/.config/opencode/plugins/
-cp documentation/opencode-memory/tools/*.ts  ~/.config/opencode/tools/
-```
+**3. Point the dataset at the key.** The ★ is already attached to *your* identity, and the
+key resolves to that identity — so there is nothing else to configure on the RAG side. The
+dataset name and password are never sent anywhere: the backend resolves both from the
+presented key (§ 2.3).
 
-(Plugins load at opencode startup — restart after copying.)
+**4. Attach the key to your gateway key.** Gateway homepage → **MCP tools** → `mm-rag` →
+header name `X-API-Key`, value = the key from step 2 → **Save cred**
+(`PUT /v1/mcp/creds/mm-rag` with `{"server": "mm-rag", "headers": {"X-API-Key": "..."}}`).
+Admin path: **Admin → Keys → creds** (`PUT /admin/keys/{key_id}/mcp-creds`, same body).
 
-Notes:
-- The session-history plugin talks directly to the memory MCP server over HTTP; it defaults to the `rag-memory` URL from `opencode.jsonc` and can be overridden with `RAG_MEMORY_URL`. It relies on the same private CA opencode already needs to reach these servers (`NODE_EXTRA_CA_CERTS`).
-- Keeping them only in the global config means exactly **one** copy loads; don't also drop them into a project's `.opencode/plugins/` / `.opencode/tools/` or they load twice in that repo (harmless — the server's near-duplicate dedup skips the second write — but wasteful).
+Why this works: the gateway authenticates to `mm-rag` with its own server-level credential,
+and the per-key override is merged **last-wins** over it. The backend's delegation rule (D19)
+makes `X-API-Key` outrank a co-presented `Authorization: Bearer`, so one request carries
+both credentials and your identity wins. That is what lets many tenants share one registered
+MCP server.
 
-### Verify
-```bash
-opencode mcp list     # the rag connection should connect
-```
+Rules for the credential row:
 
-Notes for the unified config:
-- The **session-memory-logger plugin** sends `Authorization: Bearer` from `MM_RAG_BEARER_TOKEN` (or `RAG_MEMORY_BEARER_TOKEN`) on its direct HTTP writes — export the same token opencode uses, or its writes 401 against any keyed/OIDC deployment (D20 fail-closed). The legacy `X-Memory-Dataset` / `X-Dataset-Password` env headers still ride along and remain the credential path for key-unconfigured deployments.
+- **Write-only.** Values are Fernet-encrypted and no endpoint returns them; `GET` lists
+  header *names* only.
+- **Replaced wholesale per server.** Saving `{"X-API-Key": …}` replaces what that key had
+  stored for `mm-rag`; to clear, `DELETE` (an empty `PUT` is refused).
+- **Validated:** header names `[A-Za-z0-9-]+`, at most 16 headers, values ≤ 512 characters.
+  Reserved names are refused — the gateway stamps its own caller-attribution headers after
+  the merge.
+- **Scope:** the override applies to that key's calls to that server only, and grants
+  nothing — credentials are not grants.
+- **Visibility gotcha:** under the default `explicit` grant mode the MCP-tools dialog lists
+  only servers on which your key holds at least one granted tool. If `mm-rag` is missing,
+  ask for one `mm-rag` grant; the REST write itself works either way.
+- **Rotation:** rotating the *gateway* key copies the credential row verbatim; rotating the
+  *RAG* key requires re-saving the header (§ 5.1).
 
----
+**5. Turn the distiller on and verify.** Operator: set
+`settings.memory.distiller.enabled: true` and confirm the admin panel shows **Runtime
+enabled**. Then, from the gateway checkout on a machine with cluster access:
 
-## 3. Setup — Open WebUI
+    python3 scripts/check_memory_feed.py            # one-shot, exit 0 = feed healthy
+    python3 scripts/check_memory_feed.py --wait 600 # sample, wait, re-sample
 
-OWUI uses a filter (`openwebui_extension/filter.py`) with an **inlet** (auto-recall at conversation start) and an **outlet** (LLM-distilled write after each reply). Memory goes through the RAG REST API directly — no MCP needed. Full valve reference: [`openwebui_extension/README.md`](../openwebui_extension/README.md).
+The check walks the chain: deployed image tag and distiller env gates → Postgres errors from
+distiller SQL → the sweep advancing (newest marker) → the memory dataset's
+`document_count` **moving between two samples**. A moving count is the only evidence that
+memory is landing; pods Ready and a live tag are claims. For a single key, call
+`memory_status` through the gateway and read `dataset` and `writable`.
 
-> The extension dir also ships a memory-free variant, `filter_media_strip.py` (strips image/video/audio parts for text-only LLMs, no RAG at all). Use it when you want media handling without a memory
-> store. The former `filter_no_memory.py` fork was removed — the full `filter.py` covers that case by disabling its memory/SQL-lesson valves (`MEMORY_ENABLED`, `SQL_LESSONS_ENABLED`).
+### 2.3 Which dataset a call uses
 
-### Per-user isolation (SSO)
+Dataset, in this order — first hit wins:
 
-OWUI filter Valves are **global** (admin-configured once), so per-user passwords can't live in Valves. The filter derives **two** per-user secrets from the SSO-authenticated `__user__` identity at runtime:
+1. `X-Memory-Dataset` request header (client-set; the legacy and enrollment path)
+2. the caller's ★ binding from the access store, falling back to `MEMORY_DATASET` (env)
+3. an explicit `dataset_name` **argument** — only when nothing above resolved
 
-```
-dataset_name = MEMORY_DATASET_PREFIX + sanitised(__user__.id)
-             e.g. "owui-memory-a1b2c3d4"
+An explicit argument that **disagrees** with a resolved binding is refused rather than
+honoured. That is the prompt-injection guard: a model cannot retarget memory writes at
+another identity's store.
 
-password     = HMAC-SHA256(MEMORY_SECRET, __user__.id)[:18]   (base64url, 24 chars)
-             e.g. "c82tY2vCJGCxRjTwr7MDxYxs"
-```
+Password, in this order: explicit `password` argument → `X-Dataset-Password` header →
+the saved selection password for that dataset → `RAG_MEMORY_PASSWORD` (env).
 
-Because OWUI populates `__user__` **after** SSO authentication, a user cannot forge another user's id — the derivation is sound.
+> `RAG_MEMORY_DEFAULT` (`security.memoryDefault`) is rendered by the chart and named in the
+> access-store module, but the resolver never reads it. Use the ★ or `MEMORY_DATASET`.
 
-| | `MEMORY_SECRET` set (recommended) | `MEMORY_SECRET` empty (fallback) |
+### 2.4 Configuration
+
+Chart/env keys (restart required):
+
+| Key | Default | Effect |
 |---|---|---|
-| Dataset name | per-user (from `__user__.id`) | per-user (from `__user__.id`) |
-| Dataset password | per-user (HMAC-derived, unpredictable) | shared (`MEMORY_PASSWORD`) |
-| If password leaks | one user exposed | all users exposed |
-| Admin setup | one `MEMORY_SECRET` string | one `MEMORY_PASSWORD` string |
+| `settings.memory.distiller.enabled` | `false` | master switch; false unmounts the routes (404) |
+| `settings.memory.distiller.server` | `mm-rag` | registry row the **probe** resolves |
+| `settings.memory.distiller.tool` | `add_memory` | write tool |
+| `settings.memory.distiller.probeTool` | `memory_status` | capability probe |
+| `settings.memory.distiller.gateBackoffS` | `900` | how long a gate-skipped row waits before retrying (0 = every pass) |
+| `settings.memory.distiller.rawFallback` | `true` (chart) | on a model failure after the gates, write the raw transcript as `session_history`; `false` (the G2 example) leaves the row due instead |
+| `settings.memory.distiller.minDocChars` | `100` (chart) | body floor; a shorter document is dropped as a stub |
+| `settings.memory.distiller.disableThinking` | `true` | sends `chat_template_kwargs {"enable_thinking": false}`; engines without the kwarg ignore it |
 
-### Setup steps (SSO-enabled, recommended path)
+Admin panel keys (no redeploy; DB-backed, audited):
 
-1. Generate a random secret:
-   ```bash
-   python -c "import secrets; print(secrets.token_urlsafe(32))"
-   ```
-2. Install the filter (Admin Panel → Functions → paste `filter.py`).
-3. In the filter ⚙️ set:
-   - `MEMORY_DATASET_PREFIX` (default `owui-memory-` is fine)
-   - `MEMORY_SECRET` (your random secret)
-   - `MEMORY_AUTO_CREATE = true` (zero per-user provisioning)
-   - `DISTILL_LLM_URL` / `DISTILL_LLM_MODEL` / `DISTILL_LLM_API_KEY`
-4. Leave `MEMORY_ENABLED = true`. Recall starts immediately (empty for users whose dataset doesn't exist yet); writes start once the distillation LLM is configured (and auto-create the dataset first).
+| Key | Default | Effect |
+|---|---|---|
+| `enabled` | `true` | AND-ed with the env switch; off = 503 "paused by admin" |
+| `model` | empty | summarizer model; empty = the caller's own routing |
+| `offpeak_only` | `false` | scheduled distills run only while the summarizer model's off-peak evaluator reports low demand |
+| `debounce_minutes` | `5` | quiet window before a conversation is due |
+| `max_tokens` | `0` → 4096 | reduce output cap (512–32768 when set) |
 
-The distillation LLM can be any small fast model — it just decides "is this worth remembering?" and writes 1-3 standalone sentences. It does NOT need to be the same model the user is chatting with.
+> The off-peak trap: with `offpeak_only: true` and the deployment's off-peak feature
+> disabled (no per-model evaluator, no PromQL), the fallback verdict is "busy", so the sweep
+> returns on every pass and the feed silently never runs.
+
+### 2.5 When nothing is written
+
+| Situation | What happens |
+|---|---|
+| Key not attached (no ★, no header dataset) | `200 {"ok": false, "inert": true}`; no model spend |
+| Probe error or timeout | read as not attached (fail-safe inert) |
+| Model failure after the gates, `rawFallback: true` | the raw transcript is written as `session_history` — nothing is lost, but a raw transcript chunks into many fragments and dilutes recall |
+| Model failure, `rawFallback: false` | nothing is written, the row stays due and backs off; the conversation is still in the canonical store |
+| Reply hit the output cap, or a required section is missing | rejected whole, row left due |
+| Near-duplicate of another session's summary (0.70 containment) | suppressed, and the row is marked done so the map-reduce is not re-spent |
+| Body under `minDocChars` | dropped as a stub, row marked done |
+| Summary write fails | one retry as `session_history` with the raw transcript, regardless of `rawFallback` |
+
+A playbook write failure never fails the summary write: the playbook is best-effort, logged,
+and the summary result is unchanged.
+
+### 2.6 Pointing the distiller at a different memory server
+
+The distiller is not mm-rag-specific. Any MCP server satisfying this contract integrates by
+changing chart values:
+
+1. **A write tool** taking `{text, metadata}`; the gateway sends
+   `metadata: {kind, session_id, source, prompt_version}`.
+2. **A probe tool** taking no arguments and returning JSON with at least
+   `{memory_available, writable}` (optionally `dataset`, `unlocked`, `detail`), answered
+   **about its own caller** from the presented credential — the gateway never passes an
+   identity.
+3. **Per-user identity by request header**, so a per-key override can select the caller
+   (the mm-rag pattern: `X-API-Key`, or the legacy `X-Memory-Dataset` /
+   `X-Dataset-Password` pair).
+
+Two gaps to know before renaming servers: the **probe** resolves
+`settings.memory.distiller.server` while the **write** and both due-query joins resolve
+`settings.memory.enroll.server`, so set both; and a backend without a probe tool is inert —
+the "tools/list fallback" described in some code comments does not exist.
 
 ---
 
-## 4. Sharing one memory store across both apps
+## 3. Playbook memory (procedural)
 
-Datasets are client-agnostic (just a Qdrant collection + PVC files), so **one shared dataset per user works across opencode + OWUI with no code changes**. This is the recommended structure.
+Facts and session summaries do not tell an agent how a *class of task* was solved. A playbook
+is a procedure with a task signature, the conditions it applies to, ordered steps, known
+failure modes, an outcome inferred from the trace, and success/fail counters. It is stored
+as its own memory document, so recall returns the procedure without the session around it,
+and it is ranked by evidence rather than by how plausible the prose reads.
 
-Point both clients at the same dataset name + password:
+### 3.1 The record
 
-- **opencode:** `RAG_MEMORY_DATASET=andrew-memory`, `RAG_MEMORY_PASSWORD=<pw>`
-- **OWUI:** set `MEMORY_DATASET_PREFIX` so the derived name matches, or run OWUI single-user with a fixed dataset.
+    {"task_signature": "recover a CrashLoopBackOff pod whose finalizer never clears",
+     "applies_when":   ["deletionTimestamp set", "kubectl delete hangs"],
+     "steps":          ["check finalizers", "check webhook", "check subresource"],
+     "failure_modes":  ["assumed RBAC"],
+     "outcome":        "success" | "abandoned"}
 
-### Provenance
+Exactly those five keys — an extra key rejects the record. Bounds: `task_signature` 8–200
+characters on one line; 1–8 `applies_when`; 1–15 `steps`; 0–8 `failure_modes`; all
+non-empty strings. Stored payload adds `playbook_key`, `steps_fingerprint`, `outcome`,
+`outcome_source`, `evidence_thread`, `last_validated`, `success_count`, `fail_count`,
+`last_note`.
 
-Memories carry a `source` field recording **which client wrote them**. The value is supplied by the WRITER in `metadata.source`; the server stores it verbatim and never invents one:
+### 3.2 Emission: what the gateway enforces
 
-- opencode → `"source": "opencode:memory"` (the `session-memory-logger` plugin stamps it)
-- OWUI → `"source": "openwebui:memory"`
-- DSH → `"source": "dsh:memory"` (its `session-memory-logger` plugin stamps it)
-- gateway distiller → `"source": "gateway:distiller"`
-- no source declared → `"source": "unknown:memory"`
+The distiller prompt may append one `## Playbook` section (fenced JSON) after the four
+required sections. The section is optional so that a legitimately short document never fails
+the completeness check.
 
-> **Fixed 2026-10-17.** `add_memory` used to hardcode `source: "opencode:memory"` on every write and then drop the caller's own value (the carry-through loop skipped keys already in the base). Every memory in every store — the gateway distiller's and DSH's included — therefore claimed to be opencode's. A label that is always the same string cannot attribute anything, so it silently defeated per-writer filtering and audit. Now the caller's `metadata.source` wins, and an undeclared writer is recorded as `unknown:memory` rather than mislabelled. **Memories written before that date still carry the old value and cannot be re-attributed** — treat `source` on pre-2026-10-17 memories as unreliable.
+Two decisions are made server-side, not by the model:
 
-Recall currently surfaces memories from all clients (no `source` filter at search time). If cross-client recall becomes noisy, a server-side search filter on `source` is a small follow-up — not needed today.
+**The gate.** Applied whenever the trace carries tool data (assistant tool calls or tool
+rows). A session qualifies only with **at least 4 tool calls**, **fewer than 3 denied tool
+results**, **no repeated identical call (3+)**, and no budget marker. Below the bar the
+section is stripped and no playbook is written, even if the model emitted one. A trace with
+no tool data is structurally indeterminate, so it stays eligible and the prompt-side gate
+governs.
+
+**The outcome label is inferred from trace signals**, and the model's own claim is
+discarded:
+
+| Signal | Result |
+|---|---|
+| budget marker (`budget_exceeded`, `budget exceeded`) | `abandoned` |
+| any denied tool result (1+) | `abandoned` |
+| the same call twice or more | `abandoned` |
+| tool-error ratio > 0.5 over 4+ results | `abandoned` |
+| none of the above | `success` |
+
+`outcome_source` is `inferred` only for those labels. Where nothing is inferable — the
+inline `POST /v1/distill` path has no message rows, or the trace carries no tool data — the
+model's claim may be stored but is stamped `outcome_source: "unverified"`. A self-assessed
+label wearing "inferred" is the failure mode this field exists to prevent, so the two are
+never conflated.
+
+The playbook is a **second** document; the summary body is byte-identical to what it would
+have been. A failed playbook write is logged and swallowed.
+
+### 3.3 Storage: supersession and counters
+
+- `playbook_key = sha256(normalized task signature)` identifies the task class.
+- `steps_fingerprint = sha256(normalized steps)` identifies the procedure.
+- A new record **supersedes** an old one only when **both** match: same task class, same
+  procedure. It replaces the prior document and inherits its counters.
+- Same task signature but different steps is a second **variant**, not a rewrite: both are
+  kept, ranked by evidence, and recall reports the disagreement.
+- Counters merge with `max()`, so a replayed or retried supersession cannot inflate the
+  evidence. The gateway emits `success_count: 0`, `fail_count: 0` on every new record;
+  the store does the inheriting.
+- Supersession is a delete-then-write, which is not atomic: the prior record is snapshotted
+  first and restored if the new write fails, so a failed write cannot destroy a playbook and
+  its counters.
+
+### 3.4 Recall and the evidence loop
+
+`recall_playbooks(task, k=3)` matches the task lexically against each record's
+`task_signature` and `applies_when` (token overlap). If nothing matches it returns the
+whole store ranked by evidence and says so, so the model can judge relevance itself.
+
+Ranking is by **smoothed success rate** `(success + 1) / (success + fail + 2)` — Laplace
+smoothing, so 9/2 still outranks 1/1 while one success beats an untried record. Ties break on
+recency, then on `memory_id`. An untried playbook sorts **last** regardless of similarity and
+carries `evidence: "unproven"`.
+
+`record_playbook_outcome(memory_id, "success" | "fail", note="")` is the write half of the
+loop: it increments the counter, stamps `last_validated` and stores `last_note` (≤ 500
+characters). A playbook that is recalled but never scored stays unproven and sorts last
+forever — the counter is the only ranking signal the store trusts.
+
+**Disagreement is a state to report, not an error to resolve.** Two playbooks for the same
+task signature with opposite steps are both returned, with their counts, and the conflict is
+stated. Do not collapse them with a summarizer.
+
+Two limits worth knowing: recall scrolls at most 500 playbook points per call, and conflicts
+are detected among the records the call returns — with `k=1` a disagreement is not surfaced,
+so ask for the default 3.
+
+### 3.5 Consolidation (the lifecycle pass)
+
+`consolidate_memories(dry_run=True, limit=500)` plans — and only on request applies — three
+things:
+
+- **Importance**: `kind_weight × (1 + log1p(access_count)) × freshness`, where
+  `freshness = 0.75 + 0.25 × 2^(-age/half_life)` (bounded so freshness can order two
+  otherwise-equal records but never outweigh decay). Kind weights: playbook 1.0, decision
+  0.85, preference 0.75, project-summary 0.6, note 0.5, session_history 0.35.
+- **Decay**: `importance × exp(-ln2 × age_days / half_life)`, half-life **30 days**.
+- **Archive set**: a record is archived only when its decayed score is below the floor
+  (**0.15**) **and** it was never accessed **and** its kind is not protected. All three,
+  because any one alone archives something valuable. `playbook` is a protected kind and is
+  never auto-archived. Nothing in this package increments `access_count` today — recall does
+  not count — so the "never accessed" condition is always true in practice; and an undated
+  record is scored at age 0, which keeps its score at its kind weight (≥ 0.35) and above the
+  floor. The pass therefore reports a plan and archives little until a recall-side counter
+  exists. A record that carries no date is never archived on a guess.
+- **Contradictions**: near-duplicate pairs (cosine ≥ **0.92**) whose advice markers point in
+  opposite directions. Always report-only (up to 200 pairs): a wrong automatic merge is
+  unrecoverable.
+
+Dry run writes nothing. Applying deletes the archive set and writes decay scores back as a
+payload patch, so the next pass is explainable. There is deliberately **no scheduled
+consolidation job** — it is an operator action. If you add a cron entry, set
+`concurrencyPolicy: Forbid` so passes never overlap.
+
+### 3.6 What is deliberately absent
+
+- No auto-merge of contradictory playbooks (§ 3.5).
+- No training-loop consumption of the inferred labels; they are inferred, not verified.
+- Yield is low: most sessions are not procedures, so expect the store to grow slowly and
+  judge the feature by whether the playbooks it produces get recalled and scored.
+- The gateway half is upstream as of gateway **v4.1.3** (prompt version
+  `dsh-2026-11-10`). This repo keeps `integrations/pcai_llm_playbook/` — the pure contract
+  module, an idempotent patcher for older gateway checkouts, and its tests. The overlay copy
+  is byte-identical to the gateway's `src/pcai_llm/core/playbook.py`; edit the copy here and
+  re-run the patcher only when the gateway needs it re-applied
+  (`apply_playbook_patch.py --check --root <gateway>`).
+
+---
+
+## 4. Other writers (client-side, optional)
+
+These predate the gateway distiller and still work. Use one when the agent's traffic does not
+pass through the gateway, or when you want a harness-side record in addition to the distiller.
+The MCP-based writers (opencode, DSH) write to the same ★ dataset through the same tools; the
+Open WebUI filter derives its own per-user dataset instead (§ 4.2).
+
+### 4.1 opencode
+
+Two pieces, either alone or together:
+
+- **MCP tools.** One `rag` connection, bearer-authenticated (a Keycloak access token or a
+  minted key); all tools exposed; no dataset or password in any header. Template:
+  [`harness_memory_features/opencode.jsonc`](harness_memory_features/opencode.jsonc). Set
+  `MM_RAG_BEARER_TOKEN` before launching. The legacy two-connection pattern
+  (`rag-memory` + `rag-knowledge` with `X-Memory-Dataset`/`X-Dataset-Password`) still
+  works, but on a key-unconfigured deployment the anonymous identity holds only the
+  `MEMORY_DATASET` grant, so a header naming any other dataset is refused — set
+  `MEMORY_DATASET` and omit the header. See [MCP.md](MCP.md) § 3.2.
+- **Session logger plugin (optional).** Writes a structured `session_history` (prompts,
+  responses, tool calls, file changes) about 45 s after a session goes quiet, and flushes on
+  exit. Template:
+  [`harness_memory_features/opencode-memory/plugins/session-memory-logger.ts`](harness_memory_features/opencode-memory/plugins/session-memory-logger.ts);
+  it is a no-op until `RAG_MEMORY_DATASET` is exported, and it authenticates with the same
+  bearer (`RAG_MEMORY_BEARER_TOKEN` overrides it). `memory-provenance.ts` attaches git and
+  session provenance to every `add_memory`; `session-id.ts` gives the model a
+  `session-id` tool. Install:
+
+      mkdir -p ~/.config/opencode/plugins ~/.config/opencode/tools
+      cp documentation/harness_memory_features/opencode-memory/plugins/*.ts ~/.config/opencode/plugins/
+      cp documentation/harness_memory_features/opencode-memory/tools/*.ts  ~/.config/opencode/tools/
+
+  Plugins load at startup, so restart opencode. Keep them only in the global config: a copy
+  in a project's `.opencode/` loads a second time in that repo (harmless — the server's
+  near-duplicate dedup skips the second write — but wasteful).
+
+The recall/write policy the model should follow is in [AGENTS.md](AGENTS.md); it is
+harness-neutral and worth copying into a global `AGENTS.md`.
+
+Verify: `opencode mcp list` shows the `rag` connection, and
+`~/.local/share/opencode/log/session-memory.log` (override the directory with
+`SESSION_MEMORY_LOG_DIR`) shows `[session-memory]` lines.
+
+### 4.2 Open WebUI
+
+A filter (`openwebui_extension/filter.py`) with an **inlet** that recalls at conversation
+start and an **outlet** that asks a small distillation LLM to write after each reply. It talks
+to the RAG REST API directly — no MCP.
+
+Valves are global, so per-user secrets are derived at runtime from the SSO-authenticated
+`__user__` identity:
+
+    dataset_name = MEMORY_DATASET_PREFIX + sanitised(__user__.id)     e.g. owui-memory-a1b2c3d4
+    password     = base64url(HMAC-SHA256(MEMORY_SECRET, __user__.id))[:18]   (24 chars)
+
+With `MEMORY_SECRET` set, one leaked password exposes one user; with it empty, all users
+share `MEMORY_PASSWORD` and only the dataset name separates them. `MEMORY_AUTO_CREATE = true`
+creates a user's dataset on first write. Changing `MEMORY_SECRET` re-derives every password,
+so existing datasets become inaccessible — re-create them or update their passwords.
+
+Full valve reference, media routing and the SQL-lessons loop:
+[`openwebui_extension/README.md`](../openwebui_extension/README.md).
+
+### 4.3 DSH
+
+- **Through the gateway (default):** nothing to install. DSH traffic feeds the canonical
+  store, so the distiller covers it like any other client; the agent only needs `mm-rag` in
+  its tool set for on-demand `search_memory` / `recall_playbooks`.
+- **Harness-side distiller:** the `@deepseek-ai/dsh-session-memory-distiller` plugin needs a
+  `provider` and `model` plus the transport config (`url`, and
+  `RAG_MEMORY_DATASET`/`RAG_MEMORY_PASSWORD` in the DSH process env, or a ★ binding).
+  Without provider+model every write falls back to the raw transcript.
+- **Session logger host plugin (optional):** the template at
+  `harness_memory_features/dsh-memory/plugins/session-memory-logger.ts` mirrors the opencode
+  plugin — it reconstructs the session surface and writes `kind: session_history` after the
+  session goes quiet. It is a host-plane plugin (it needs Node globals, which the dynamic
+  sandbox blocks) and reads `RAG_MEMORY_DATASET`/`RAG_MEMORY_PASSWORD` from the DSH process
+  env. Install and runtime notes:
+  [`harness_memory_features/dsh-memory/README.md`](harness_memory_features/dsh-memory/README.md).
 
 ---
 
 ## 5. Operations
 
-### Deleting memories
+### 5.1 Rotation
 
-Use the MCP **`delete_memory`** tool: pass the `memory_ids` exactly as `search_memory` / `list_memories` returned them (explicit IDs only — nothing query-directed; a split memory's chunks delete one at a time, so pass every chunk id; a D26 read-only grant refuses the delete). REST still works:
-- **REST:** `DELETE /api/datasets/{name}/documents/{doc_id}` (find the `doc_id` via `GET /api/datasets/{name}/documents`).
-- To correct a wrong memory, write a new corrected one and tell the user the old one is superseded (dedup won't catch it because the text differs).
+- **RAG key**: rotate on `/access` (`{"rotate": true}`); the old key stops authenticating
+  immediately. Re-save the `X-API-Key` override on the gateway key afterwards — an unknown
+  or revoked key does **not** fall back to the gateway's server-level credential; the backend
+  answers 401 and the distiller logs it as a probe failure.
+- **Gateway key**: `POST /admin/keys/{id}/rotate` copies `mcp_server_creds` verbatim
+  (`creds_copied` in the response), so the memory identity survives with no re-prompt.
+- **OWUI `MEMORY_SECRET`**: re-derives every per-user password; existing datasets become
+  inaccessible (§ 4.2).
 
-### Tuning dedup aggressiveness
+### 5.2 Multi-replica deployments
 
-`RAG_DEDUP_THRESHOLD` (env var on the MCP/API container, default `0.995`):
-- **Raise to 0.998** — more conservative, keeps more distinct facts (good for a curated memory store).
-- **Lower to 0.97** — collapses more aggressively, smaller store (risk: merges distinct facts that happen to be semantically close).
+The MCP unlock cache is per-process; the REST unlock cache is Redis-backed. On a multi-replica
+chart, pass `password=` on each MCP tool call, or `select_dataset` once so the password is
+saved server-side (the ★ path does this). The gateway distiller is unaffected — it resolves
+everything from the presented key.
 
-### Capping memory size (tokens)
+### 5.3 Correcting, deleting, curating
 
-Every memory — session histories *and* LLM-curated notes — is split into documents of at most **`MEMORY_MAX_TOKENS`** tokens each (MCP container env var, default `8192`), mirroring dataset-side text splitting. The split uses the bundled tokenizer (`RAG_TOKENIZER_PATH`; falls back to ~4 chars/token). The **header is prepended to every chunk**, so each split carries the session/provenance info
-(`session_id` in the payload, header block in the text). Split memories are marked with `memory_chunks` / `chunk_index` / `chunk_total` / `memory_truncated` payload fields.
+Write a corrected memory and tell the user the old one is superseded (dedup will not catch it
+because the text differs), or delete by explicit id with `delete_memory`.
+`forget_session(session_id)` removes one session's stored history only. REST equivalents:
+`DELETE /api/datasets/{name}/documents/{doc_id}`.
 
-Set the budget via `extraEnv` in the helm chart (e.g. `extraEnv: {MEMORY_MAX_TOKENS: "8192"}`). Keep it at or below the embedder's context window (the image bundles an 8192-token embedding model) so each chunk embeds fully.
+Two curation scripts ship in `scripts/`:
 
-**Sessions are replaced in place.** When a `session_history` memory is re-written (a session grows and is re-flushed), `add_memory` first deletes the previous chunks for that session, then stores the new ones — so the store keeps **one current history per session** instead of accumulating copies every time the session is restarted.
+- `dedupe-memories.py` — reads a full-fidelity JSONL export and groups duplicates two ways:
+  same `session_id` + `memory_kind` (what supersede-in-place would have done at write time),
+  and near-identical records across sessions (shingle-Jaccard ≥ 0.70, which catches one
+  conversation distilled repeatedly under fresh thread ids). Dry-run by default; it writes
+  the deletion manifest it would apply.
+- `migrate-my-memory.py` — upgrades a memory dataset to the hybrid dense + BM25 schema by
+  exporting and re-importing it (the re-embed rebuilds the sparse vectors). It keeps the
+  export as the rollback copy and re-applies the dataset password on import.
 
-### Rotating the OWUI `MEMORY_SECRET`
-
-Changing `MEMORY_SECRET` re-derives all per-user passwords. Existing datasets (hashed with the old derived passwords) become inaccessible. To rotate: re-create each user's dataset, or update each dataset's password via the REST API.
-
-For opencode, "rotation" = changing the dataset's password via the REST API and updating `RAG_MEMORY_PASSWORD` in users' env.
-
-### Confirming it's working
-
-- **opencode:** `opencode mcp list` shows the `rag` connection (unified config; `rag-memory` + `rag-knowledge` on the legacy two-connection pattern); watch the tool-call stream for `rag_search_memory` / `rag_add_memory`. The session-history plugin writes `[session-memory] …` diagnostics to `~/.local/share/opencode/log/session-memory.log` (override the directory with `SESSION_MEMORY_LOG_DIR`) and stores records with `kind: session_history`. The plugin never writes to the
-  terminal — TUI output from plugins would overlap the display.
-- **OWUI:** check the filter logs for `Memory recall: N hit(s)` and `Memory stored in 'owui-memory-…': …`. Recall injects a system message; writes happen silently in the outlet.
-- **Server:** `kubectl logs -l app=rag-mcp-server -c rag-mcp-server` shows tool invocations; `GET /api/datasets/{name}` returns `document_count` to confirm writes are landing.
-- **Multi-replica:** in stateless mode (v1.3.0+), each request logs as a fresh transport (no "Created new transport with session ID" line). The REST unlock cache is shared via Redis (not in-memory) — verify with `kubectl exec deploy/rag-mcp-server-redis -- redis-cli KEYS '*unlock*'`. The MCP unlock cache is per-process; on multi-replica deployments pass `password=` on each MCP tool call instead of
-  relying on `unlock_dataset`.
-- **API-key auth DOES affect the memory plugins:** both the DSH and opencode session-memory plugins talk MCP (`/mcp`, `tools/call`), and the MCP transport has its OWN API-key middleware (`RAG_API_KEYS` / `MCP_API_KEYS`, opt-in) — once keys are configured, every `/mcp` request, plugin writes included, must carry the key/bearer (D20 fail-closed: an unauthenticated write 401s). Only direct REST callers use the `X-RAG-Api-Key` header.
-
-
-### Troubleshooting
+### 5.4 Troubleshooting
 
 | Symptom | Likely cause | Fix |
 |---|---|---|
-| opencode: `ToolError: No memory dataset specified` | No ★ binding (D16) and no `X-Memory-Dataset` header / `RAG_MEMORY_DEFAULT` / `MEMORY_DATASET` set | ★ your memory dataset once on `/access` (§ 2), or export `RAG_MEMORY_DATASET` |
-| opencode: no `[session-memory]` lines in `session-memory.log` | Plugin not loaded | Plugins load at startup — quit and restart opencode; confirm `documentation/opencode-memory/plugins/session-memory-logger.ts` (or the global copy) exists |
-| opencode: `Incorrect password for dataset` | `RAG_MEMORY_PASSWORD` wrong / stale | Re-verify against the dataset's password |
-| opencode: `rag-memory` connection not listed | URL unreachable / ingress token missing | Check `RAG_INGRESS_TOKEN` and the URL; try `opencode mcp debug rag-memory` |
-| opencode: `Session not found` (404) on MCP calls | Multi-replica deployment running stateful MCP mode (pre-v1.3.0) | Upgrade to v1.3.0+ which enables `stateless_http=True`; see [SCALE.md](SCALE.md) |
-| Both servers exit at startup: `MEDIA_TOKEN_SECRET is required` | The legacy `?password=` media URLs were removed; the shared HMAC secret isn't set | Set `security.mediaTokenSecret` in the helm chart (shared by both containers) before deploying |
-| OWUI: no memories recalled for a new user | Dataset doesn't exist yet | Set `MEMORY_AUTO_CREATE=true`, or pre-create the user's dataset |
-| OWUI: `Memory store failed` in logs | Derived password ≠ dataset's password (e.g. `MEMORY_SECRET` changed) | Re-create the dataset or restore the old secret |
-| OWUI: distillation never writes | `DISTILL_LLM_*` not set, or replies < `DISTILL_MIN_REPLY_CHARS` | Configure distillation LLM; lower the char threshold if needed |
-| Both: recall feels noisy | Paraphrastic dups accumulating | Raise `RAG_DEDUP_THRESHOLD` toward 0.998 |
+| Distill routes 404 | `settings.memory.distiller.enabled` false | set it true and restart |
+| Distill routes 503 | admin toggle off | Admin UI → Memory Distiller → enabled |
+| `{"ok": false, "inert": true}` | key not attached | run `memory_status`; check the ★ and the header row |
+| Probe `memory_available: false` | no ★ and no `X-Memory-Dataset` | create/star a dataset (§ 2.2 step 1) |
+| Probe `writable: false` | read-only grant on the ★ | get an rw grant |
+| Probe detail *"not in the enabled registry"* | server row missing or disabled | register + enable `mm-rag`; check `settings.memory.distiller.server` |
+| Probe detail *"memory probe failed: …"* | stale RAG key or transport | re-save the header override (§ 5.1) |
+| `memory_status` says attached but the count is flat | watching the wrong dataset | resolve which dataset the *key* uses (§ 2.3) |
+| Memory lands in an unexpected dataset | a stale `X-Memory-Dataset` header beats the ★ | update or DELETE the header override |
+| opencode: `ToolError: No memory dataset specified` | no ★, no header, no `MEMORY_DATASET` | star a dataset, or export `RAG_MEMORY_DATASET` |
+| opencode: no `[session-memory]` lines | plugin not loaded | restart opencode; check the plugin path |
+| OWUI: no memories for a new user | dataset does not exist | `MEMORY_AUTO_CREATE=true`, or pre-create it |
+| OWUI: `Memory store failed` | derived password ≠ dataset password | re-create the dataset or restore the old secret |
+| Both servers exit at startup: `MEDIA_TOKEN_SECRET is required` | the shared media HMAC secret is unset | set `security.mediaTokenSecret` |
+| Recall feels noisy | paraphrastic duplicates accumulating | raise `RAG_DEDUP_THRESHOLD` toward 0.998 |
 
 ---
 
-## 6. Reference — file map
+## 6. Files
 
-| File | What's in it |
+| File | What is in it |
 |---|---|
-| `src/multimodal_rag/mcp_server.py` | `add_memory` / `search_memory` tools, `_MemoryHeaderMiddleware`, `_arun_retrieval` |
+| `src/multimodal_rag/mcp_server.py` | memory tools, `_MemoryHeaderMiddleware`, dataset/password resolution |
+| `src/multimodal_rag/dataset_manager.py` | memory write, supersede, playbook supersession, chunking |
+| `src/multimodal_rag/playbook.py` | store-side playbook contract: key, fingerprint, ranking, conflicts, formatting |
+| `src/multimodal_rag/memory_consolidation.py` | importance/decay planner and the archive/contradiction pass |
+| `src/multimodal_rag/api_server.py` | `/api/access/*` (self-mint, ★, selections), dataset create/select, short-term memory |
+| `src/multimodal_rag/templates/index.html` | the homepage memory panel and the one-click create flow |
 | `openwebui_extension/filter.py` | OWUI inlet (recall) + outlet (distil/store), per-user HMAC, auto-create |
-| `documentation/opencode-memory/plugins/session-memory-logger.ts` | Template — auto-writes a structured per-session history (`kind: session_history`) to the memory dataset |
-| `documentation/opencode-memory/plugins/memory-provenance.ts` | Template — attaches git + session provenance to every `add_memory` call |
-| `documentation/opencode-memory/tools/session-id.ts` | Template — `session-id` custom tool |
-| `documentation/opencode.jsonc` | Two-entry MCP config template for opencode |
-| `documentation/AGENTS.md` | opencode proactive recall/write policy |
-| `documentation/MCP.md` | MCP tool reference + all connection configs |
-| `documentation/DEPLOYMENT.md` | Build, helm chart, verify, troubleshoot |
-| `documentation/FEATURES.md` | Deep technical reference (formats, embedding, MCP server internals) |
-| `documentation/MEMORY.md` | This file — per-app memory setup + operations |
-| `openwebui_extension/README.md` | OWUI filter valves, per-user isolation, setup |
+| `documentation/harness_memory_features/opencode-memory/` | opencode plugin and tool templates |
+| `documentation/harness_memory_features/opencode.jsonc` | opencode MCP config template |
+| `documentation/harness_memory_features/dsh-memory/` | DSH host-plugin template |
+| `documentation/AGENTS.md` | the recall/write policy an agent should follow |
+| `integrations/pcai_llm_playbook/` | the gateway-side playbook contract, patcher and tests |
+| `scripts/dedupe-memories.py` | curation pass: same-session and cross-session duplicate detection (dry-run by default) |
+| `scripts/migrate-my-memory.py` | export → re-import a memory dataset to rebuild the hybrid dense + BM25 schema |
+| gateway `scripts/check_memory_feed.py` | end-to-end feed check (tag → gates → sweep → moving count) |
+| [MCP.md](MCP.md) | the generated tool reference and connection configs |
+| [FEATURES.md](FEATURES.md) | design rationale for the mechanisms above |

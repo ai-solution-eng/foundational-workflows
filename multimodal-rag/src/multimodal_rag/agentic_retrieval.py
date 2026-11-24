@@ -94,6 +94,17 @@ MIN_JUDGE_TIMEOUT_S = 0.1
 MAX_JUDGE_TIMEOUT_S = 300.0
 DEFAULT_JUDGE_TIMEOUT_S = 10.0
 
+# Total wall-clock budget for one loop (P1-12, audit 2026-11-20).  The judge
+# was already bounded but the SEARCHES were not: with max_rounds=8 and
+# media-heavy postprocessing one call could occupy minutes of GPU with no
+# cancellation.  Like the judge timeout this is ALWAYS bounded -- a
+# non-positive/missing/unparseable value means "use the default", never
+# "unbounded" -- and it is deliberately generous so it never fires on a
+# healthy query.
+MIN_AGENTIC_DEADLINE_S = 1.0
+MAX_AGENTIC_DEADLINE_S = 600.0
+DEFAULT_AGENTIC_DEADLINE_S = 120.0
+
 # How much retrieved context the default judge prompt carries.  Bounded so the
 # judge call is cheap and a huge page cannot blow the model's context.
 _JUDGE_RESULT_LIMIT = 8
@@ -110,6 +121,7 @@ STOP_REASONS = (
     "no_rewrite",  # judge said "not sufficient" but gave no usable rewrite
     "repeated_rewrite",  # judge proposed a query that was already searched
     "judge_timeout",  # judge exceeded judge_timeout_s
+    "deadline",  # the whole loop exceeded deadline_s (fail open)
     "judge_error",  # judge raised
     "invalid_verdict",  # judge returned None / unparseable garbage
     "search_error",  # a FOLLOW-UP search raised (round 1 errors propagate)
@@ -148,6 +160,9 @@ class AgenticConfig:
     max_total_searches: int = 4
     min_round_gain: int = 0
     judge_timeout_s: float = DEFAULT_JUDGE_TIMEOUT_S
+    # Total wall-clock budget for the whole loop (P1-12).  Additive: the
+    # default is generous, so a healthy query never sees it.
+    deadline_s: float = DEFAULT_AGENTIC_DEADLINE_S
 
     def normalized(self) -> AgenticConfig:
         """Return a copy with every field clamped into its supported range.
@@ -162,6 +177,7 @@ class AgenticConfig:
             max_total_searches=_clamp_int(self.max_total_searches, 1, MAX_AGENTIC_SEARCHES, 4),
             min_round_gain=_clamp_int(self.min_round_gain, 0, 1000, 0),
             judge_timeout_s=_bounded_judge_timeout(self.judge_timeout_s),
+            deadline_s=_bounded_deadline(self.deadline_s),
         )
 
 
@@ -204,6 +220,22 @@ def _clamp_int(value: Any, low: int, high: int, default: int) -> int:
     except (TypeError, ValueError):
         return default
     return max(low, min(high, number))
+
+
+def _bounded_deadline(value: Any) -> float:
+    # Coerce *value* to a POSITIVE, bounded total-loop deadline (P1-12).
+    #
+    # Same contract as _bounded_judge_timeout: non-positive, missing (None),
+    # NaN/inf or unparseable input means "use the default" -- NEVER "no
+    # deadline" -- so a config that serialises an absent value as 0 cannot
+    # hand the loop an unbounded wait.
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return DEFAULT_AGENTIC_DEADLINE_S
+    if not math.isfinite(number) or number <= 0.0:
+        return DEFAULT_AGENTIC_DEADLINE_S
+    return max(MIN_AGENTIC_DEADLINE_S, min(MAX_AGENTIC_DEADLINE_S, number))
 
 
 def _bounded_judge_timeout(value: Any) -> float:
@@ -631,8 +663,33 @@ async def run_agentic_retrieval(
         if trace.rounds >= cfg.max_rounds:
             trace.stop_reason = "max_rounds"
             break
+        # P1-12: enforce the caller's wall-clock budget on the SEARCH too (the
+        # judge already has its own).  Checked before each round and applied as
+        # a wait_for, so an over-budget search is CANCELLED rather than left
+        # running on the GPU after the client gave up.
+        remaining = cfg.deadline_s - (time.monotonic() - started)
+        if remaining <= 0:
+            trace.stop_reason = "deadline"
+            logger.warning(
+                "agentic retrieval: deadline_s=%.1f exhausted after %d round(s) -- returning %d collected result(s)",
+                cfg.deadline_s,
+                trace.rounds,
+                len(results),
+            )
+            break
         try:
-            raw = await _invoke(search_fn, current)
+            raw = await asyncio.wait_for(_invoke(search_fn, current), timeout=remaining)
+        except (asyncio.TimeoutError, TimeoutError):
+            # The caller's own bound, not a fault: fail open with whatever was
+            # already collected (nothing on round 1), like every other
+            # judge-side degradation.
+            trace.stop_reason = "deadline"
+            logger.warning(
+                "agentic retrieval: deadline_s=%.1f exceeded during a search -- returning %d collected result(s)",
+                cfg.deadline_s,
+                len(results),
+            )
+            break
         except Exception:
             if trace.rounds == 0:
                 # No collected results to fail open to -- surface the caller's

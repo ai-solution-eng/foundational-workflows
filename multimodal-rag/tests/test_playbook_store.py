@@ -516,7 +516,7 @@ class _MemoryDM:
                 touched += 1
         return touched
 
-    def supersede_playbook_memory(self, name: str, key: str, new_counts=None, new_steps=None) -> dict:
+    def supersede_playbook_memory(self, name: str, key: str, new_counts=None, new_steps=None, new_text=None) -> dict:
         self.supersede_calls.append((name, key, dict(new_counts or {}), new_steps))
         return {
             "deleted": 1,

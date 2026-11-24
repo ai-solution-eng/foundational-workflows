@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping
+from datetime import datetime
 from typing import Any, NamedTuple
 
 __all__ = [
@@ -48,6 +49,7 @@ __all__ = [
     "ReapDecision",
     "compute_expires_at",
     "dataset_deletable",
+    "dataset_expired",
     "dataset_point_reapable",
     "effective_lifetime",
     "reap_decision",
@@ -322,3 +324,44 @@ def dataset_deletable(meta: Any) -> bool:
     if meta.get("kind") != "short_term":
         return False
     return validate_stored_lifetime(meta.get("lifetime"), field="dataset lifetime") is not None
+
+
+def dataset_expired(meta: Any, now: Any) -> bool:
+    """True only when the meta PROVES its own dataset window has elapsed.
+
+    P1-5 (audit 2026-11-20): the Phase 2 dataset sweep may reclaim a
+    short_term dataset only when its lifetime is provably OVER -- created +
+    lifetime < now.  Every unprovable input reads as NOT expired
+    (fail-closed): a missing lifetime, a missing/garbled ``created`` stamp,
+    a non-mapping meta.  A dataset that is not provably expired keeps the
+    never-delete-a-dataset invariant.
+
+    The ``created`` stamp is the naive local ISO-8601 that
+    ``datetime.now().isoformat()`` writes at create time; a naive value is
+    read with the process's local clock -- the same clock that wrote it.
+    Purity is preserved: *now* is always a caller argument, never read here.
+    """
+    if not isinstance(meta, Mapping):
+        return False
+    lifetime = validate_stored_lifetime(meta.get("lifetime"), field="dataset lifetime")
+    if lifetime is None:
+        return False
+    raw = meta.get("created")
+    if isinstance(raw, datetime):
+        created = raw
+    elif isinstance(raw, str) and raw.strip():
+        try:
+            created = datetime.fromisoformat(raw.strip())
+        except ValueError:
+            return False
+    else:
+        return False
+    try:
+        created_epoch = created.timestamp()
+    except (OSError, OverflowError, ValueError):
+        return False
+    now_ts = _require_timestamp(now, field="now")
+    # Strictly before now, matching the point-level boundary:
+    # expires_at == now is NOT expired, and neither is a dataset whose
+    # window ends exactly now.
+    return created_epoch + lifetime < now_ts

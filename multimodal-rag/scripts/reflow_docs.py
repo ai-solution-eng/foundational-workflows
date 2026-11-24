@@ -22,8 +22,8 @@ Writes happen in place (same inode), preserving any hardlink twins.
 Usage:
   scripts/reflow_docs.py [PATH ...] [--width N] [--check]
 
-With no PATHs, reflows the repo's documentation set (README, USAGE,
-CHANGELOG, documentation/*.md, openwebui_extension/README.md).
+With no PATHs, reflows the repo's documentation set (README,
+documentation/*.md, openwebui_extension/README.md).
 `--check` reports what would change without writing.
 """
 
@@ -39,16 +39,16 @@ REPO = Path(__file__).resolve().parent.parent
 
 DEFAULT_PATHS = [
     "README.md",
-    "USAGE.md",
-    "CHANGELOG.md",
     "documentation/DEPLOYMENT.md",
     "documentation/VERIFICATION.md",
     "documentation/FEATURES.md",
     "documentation/BENCHMARKS.md",
-    "documentation/memory/README.md",
-    "documentation/memory/opencode.md",
-    "documentation/memory/owui.md",
-    "documentation/memory/dsh/README.md",
+    "documentation/CHANGELOG.md",
+    "documentation/CONFIGURATION.md",
+    "documentation/FAITHFULNESS-EVAL.md",
+    "documentation/MEMORY.md",
+    "documentation/MCP.md",
+    "documentation/AGENTS.md",
     "openwebui_extension/README.md",
 ]
 

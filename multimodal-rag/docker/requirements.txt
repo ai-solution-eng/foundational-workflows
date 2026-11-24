@@ -14,7 +14,17 @@ aiofiles>=23.0.0
 qdrant-client>=1.19.0,<2
 
 # LLM
-openai
+# PIN POLICY (P2-27, 2026-11-20 audit): every entry in this file carries at
+# least a version floor; a floor-only entry still resolves FRESHLY at each
+# build, so two builds of the same chart version can ship different bits.
+# For openai that is not theoretical: its minor releases have changed client
+# behaviour under us (retry/timeout defaults, wire format, deprecations), and
+# it authenticates every model call — so it carries an EXACT pin (==) to the
+# version the eval gates actually ran against. To bump it: change the pin,
+# run the faithfulness/eval gates, commit — never widen back to a floor or a
+# bare name. The image-side counterpart is the chart's optional
+# image.digest pin (values image.digest) which freezes the built image.
+openai==3.22.1
 openai-agents>=0.20.0
 
 # MCP server

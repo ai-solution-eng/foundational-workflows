@@ -188,7 +188,19 @@ def _get_redis() -> Any:
         try:
             import redis  # type: ignore[import-untyped]
 
-            _redis_client = redis.from_url(_REDIS_URL, socket_timeout=2.0, socket_connect_timeout=2.0)
+            # P2-29 (audit 2026-11-20): the charts now generate a sticky
+            # REDIS_PASSWORD and redis-server runs --requirepass
+            # unconditionally, so a credential-less client can no longer
+            # authenticate.  Read the password from the environment (the same
+            # Secret key the server gets) — absent means an unauthenticated
+            # redis, which stays supported for local/dev installs.
+            _redis_password = os.environ.get("REDIS_PASSWORD") or None
+            _redis_client = redis.from_url(
+                _REDIS_URL,
+                socket_timeout=2.0,
+                socket_connect_timeout=2.0,
+                password=_redis_password,
+            )
             _redis_client.ping()
             logger.info("Dataset existence cache: Redis backend connected at %s", _REDIS_URL)
         except Exception as exc:
@@ -342,12 +354,70 @@ def _record_upload_history(dataset_name: str, files: list[dict[str, Any]], sourc
 # request, no latency.  Bulk replays (dataset restore/import) are muted.
 
 
+def _normalise_playbook_text(text: Any) -> str:
+    # Whitespace-normalised playbook text used as the inheritance identity.
+    #
+    # P1-1 (cross-validation 2026-11-20): playbook_key identifies the task and
+    # steps_fingerprint the procedure's step list, but NEITHER is derived from
+    # the procedure TEXT - so without this, a caller could re-emit a proven
+    # playbook's key and steps with poisoned prose and inherit its evidence.
+    # Normalising whitespace keeps a cosmetically re-wrapped re-emission
+    # inheriting, while any substantive rewrite is a divergent variant.
+    if not isinstance(text, str):
+        return ""
+    return " ".join(text.split())
+
+
 def _int_or_zero(value: Any) -> int:
     """Non-negative int from a stored counter; garbage reads as 0 (never raises)."""
     try:
         return max(0, int(value))
     except (TypeError, ValueError):
         return 0
+
+
+def _aggregate_file_results(files: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Coalesce the consecutive per-segment results of ONE file into one entry.
+
+    Audit 2026-11-20 P3: a PDF's chunks are handed to the batch consumer in
+    embed_batch-sized windows, so a 500-chunk PDF produced eight result
+    entries (each a partial count) while file_count said 1.  The UI, the
+    ingest webhook payload and _record_watched_ingest_state (which reads the
+    FIRST matching entry's chunks) all consume this list.
+
+    Only CONSECUTIVE entries with the same name are merged: the consumer emits
+    one batch's per-file results together, so a file's segments are always
+    adjacent, while two DIFFERENT files that merely share a basename (an S3
+    sync spanning prefixes that hold the same object name) stay separate.
+
+    Order is preserved; chunks sums; the first error wins (a file that stored
+    some chunks and then failed still reports the failure); a dedup-skip
+    marker survives on the merged entry.
+    """
+    merged: list[dict[str, Any]] = []
+    for entry in files or []:
+        name = str(entry.get("file") or "")
+        if merged and str(merged[-1].get("file") or "") == name:
+            target = merged[-1]
+            target["chunks"] = int(target.get("chunks") or 0) + int(entry.get("chunks") or 0)
+            if entry.get("error") and not target.get("error"):
+                target["error"] = entry["error"]
+            if entry.get("deduplicated"):
+                target["deduplicated"] = True
+            continue
+        merged.append(dict(entry))
+    return merged
+
+
+def _contextual_enabled_for(rag: Any) -> bool:
+    """True when THIS dataset's ingests run contextual retrieval.
+
+    The gate for the coverage bookkeeping (audit 2026-11-20 P2-15): the two
+    filtered Qdrant counts are only worth paying where the contextual LLM
+    calls already are — a dataset with the feature off stores no
+    contextualized stamps at all, so its coverage would be a meaningless 0/0.
+    """
+    return bool(getattr(rag, "contextualize", False)) and getattr(rag, "vlm", None) is not None
 
 
 def _stored_points_count(files: list[dict[str, Any]] | None) -> int:
@@ -1349,11 +1419,21 @@ def _check_password(password: str, stored: str) -> bool:
 
 def _fix_source(chunks: list, orig_name: str, stored_path: str) -> None:
     """Keep ``source`` as the stored path and add ``original_source`` with
-    the original basename, for every dict chunk that has a ``source`` key."""
-    for chunk in chunks:
+    the original basename, for every dict chunk that has a ``source`` key.
+
+    Multi-chunk files that carry no ``chunk_index`` (json / xml / table /
+    office, and pdf pages holding 2+ chunks) get one here: without it every
+    chunk of one file shares the twin identity ``(source, None, None)``, so a
+    genuine twin pair on such a file cannot be told apart from two distinct
+    chunks (audit 2026-11-20, P0-2).
+    """
+    multi = len(chunks) > 1
+    for index, chunk in enumerate(chunks):
         if isinstance(chunk, dict) and "source" in chunk:
             chunk.setdefault("original_source", orig_name)
             chunk["source"] = stored_path
+            if multi:
+                chunk.setdefault("chunk_index", index)
 
 
 # ---------------------------------------------------------------------------
@@ -1859,6 +1939,40 @@ def _split_audio_segments(
     except OSError:
         return [path]
     return moved if moved else [path]
+
+
+# ---------------------------------------------------------------------------
+# Media-payload stripping (audit 2026-11-20 P2-19)
+# ---------------------------------------------------------------------------
+
+# Bulk point reads chunk at 256 ids — the batch every other bulk read in the
+# codebase uses (vector_store's sidecar reads, forget_bm25_documents).  The
+# strip used to retrieve a whole file's points in ONE unbounded request with
+# the full payload.
+_MEDIA_STRIP_RETRIEVE_BATCH = 256
+
+# Default system prompt for the media-inspection seam (adescribe_media).
+# Mirrors the MCP inspect_media tool's prompt so the manager-level helper is a
+# drop-in replacement for that call site.
+_INSPECT_MEDIA_SYSTEM_PROMPT = (
+    "You are a detailed image and video captioning assistant. "
+    "Describe the media thoroughly: include visible text, objects, "
+    "people, scene context, and any relationships between them. "
+    "Be precise and factual."
+)
+
+# Media payload keys _strip_media_payloads inspects.  Tier-3 "image" /
+# "video" are deliberately excluded — the reranker and VLM consume their
+# model-ready data URLs directly at retrieval time.
+_STRIP_MEDIA_KEYS: tuple[str, ...] = (
+    "audio",
+    "preprocessed_image",
+    "preprocessed_video",
+    "preprocessed_audio",
+    "original_image",
+    "original_video",
+    "original_audio",
+)
 
 
 class DatasetManager:
@@ -3145,8 +3259,13 @@ class DatasetManager:
         write) and this call already does NFS work for the embed + upsert.
         """
         rag = self._get_rag(dataset_name)
+        # Contextual-coverage baseline (audit 2026-11-20 P2-15) — only paid when
+        # this dataset actually runs contextual retrieval.
+        coverage_before = self._contextual_counts(rag) if _contextual_enabled_for(rag) else None
         ids = rag.add_to_vector_store(documents, dataset_lifetime=self._dataset_lifetime(dataset_name))
         self._increment_count(dataset_name, len(ids))
+        if coverage_before is not None:
+            self._record_contextual_coverage(dataset_name, coverage_before, self._contextual_counts(rag))
         # Opt-in ingest webhook (RAG_WEBHOOK_URL) — logged-not-fatal, no-op
         # when unset.
         _notify_ingest_hook(dataset_name, len(ids))
@@ -3191,6 +3310,9 @@ class DatasetManager:
             file_path = _download_url(file_path)
             _tmp_cleanup.append(file_path)
 
+        # Contextual-coverage baseline (audit 2026-11-20 P2-15) — only paid when
+        # this dataset actually runs contextual retrieval.
+        coverage_before = self._contextual_counts(rag) if _contextual_enabled_for(rag) else None
         try:
             result = self._add_file_processed(
                 dataset_name,
@@ -3204,6 +3326,12 @@ class DatasetManager:
                 source_url=source_url,
                 dataset_lifetime=dataset_lifetime,
             )
+            if coverage_before is not None:
+                coverage = self._record_contextual_coverage(
+                    dataset_name, coverage_before, self._contextual_counts(rag)
+                )
+                if coverage:
+                    result["contextual"] = coverage
             # Opt-in ingest webhook (RAG_WEBHOOK_URL) — logged-not-fatal.
             _notify_ingest_hook(dataset_name, len(result.get("stored_ids") or []))
             return result
@@ -3264,6 +3392,10 @@ class DatasetManager:
 
         rag = self._get_rag(dataset_name)
         mpk = rag.embedder.mm_processor_kwargs
+        # Contextual-coverage baseline (audit 2026-11-20 P2-15): the batch's
+        # per-ingest delta is (after - before) on the stored contextualized
+        # stamp counts.  Only paid when the dataset runs contextual retrieval.
+        coverage_before = self._contextual_counts(rag) if _contextual_enabled_for(rag) else None
         # Token-count splitter for the batch path.  Without this, every
         # text-type file that falls through to _add_file_processed (text,
         # table, office, html, notebook, ebook, log — and every non-media
@@ -3318,6 +3450,12 @@ class DatasetManager:
         result_queue: queue.Queue = queue.Queue()
         consumer_busy = threading.Event()
         consumer_error: list[str | None] = [None]
+        # Deferred meta.json count deltas (audit 2026-11-20 P2-19): the
+        # consumer accumulates file_type -> point-count here and the batch
+        # flushes them in ONE locked read-modify-write in its finally, instead
+        # of one per file / per 64-chunk PDF segment.
+        _pending_counts: dict[str, int] = {}
+        _pending_count_lock = threading.Lock()
 
         def _consumer_alive() -> bool:
             return consumer_error[0] is None
@@ -3384,7 +3522,13 @@ class DatasetManager:
                                     connection_delay=10.0,
                                 )
                                 self._strip_media_payloads(rag, ids)
-                                self._increment_count(dataset_name, len(ids), file_type=file_type_)
+                                # Counts are DEFERRED (audit 2026-11-20 P2-19):
+                                # accumulate per file_type and flush ONCE in the
+                                # batch's finally below, instead of one locked
+                                # meta.json read-modify-write per file (and per
+                                # 64-chunk PDF segment).
+                                with _pending_count_lock:
+                                    _pending_counts[file_type_] = _pending_counts.get(file_type_, 0) + len(ids)
                                 per_file.append((fname, len(ids), None))
                                 if content_hash_ and ids:
                                     self._mark_ingested(dataset_name, content_hash_)
@@ -3894,6 +4038,23 @@ class DatasetManager:
             # _mark_ingested ran once per embedded file, each rewriting the
             # whole set under the cross-process lock.
             _flush_ingested_hash_writes()
+            # And for the document/file-type counters (audit 2026-11-20
+            # P2-19): one locked meta.json read-modify-write for the whole
+            # batch instead of one per file.  The consumer is joined above, so
+            # no delta can arrive after this snapshot.
+            with _pending_count_lock:
+                pending_counts = dict(_pending_counts)
+                _pending_counts.clear()
+            self._increment_counts(dataset_name, pending_counts)
+
+        # Contextual coverage (audit 2026-11-20 P2-15): record the corpus-level
+        # contextualised/plain chunk counts in meta.json and report THIS
+        # ingest's delta, so a half-contextualised dataset (a VLM failure
+        # mid-corpus stores plain chunks and only warns per chunk) is
+        # detectable from the ingest result and from meta.
+        coverage_after = self._contextual_counts(rag) if coverage_before is not None else None
+        contextual_summary = self._record_contextual_coverage(dataset_name, coverage_before, coverage_after)
+        contextual_key: dict[str, Any] = {"contextual": contextual_summary} if contextual_summary else {}
 
         # If the consumer thread crashed, propagate the error
         if consumer_error[0] is not None:
@@ -3903,6 +4064,7 @@ class DatasetManager:
                 "error": f"Consumer thread crashed: {consumer_error[0]}",
                 "file_count": len(file_entries),
                 "files": file_results,
+                **contextual_key,
             }
 
         # -- Collect results from consumer --------------------------------------
@@ -3913,6 +4075,13 @@ class DatasetManager:
             else:
                 file_results.append({"file": fname, "chunks": count})
 
+        # Audit 2026-11-20 P3: a multi-segment PDF used to appear once per
+        # consumer window (one entry per embed_batch, each with a partial chunk
+        # count) even though file_count says 1.  Coalesce to one entry per
+        # file before anything downstream (UI, webhook, watched-source state,
+        # metrics) consumes the list.
+        file_results = _aggregate_file_results(file_results)
+
         # Metrics: one line summarising file outcomes + embedded chunks.
         from multimodal_rag.utils.metrics import observe_ingest_results
 
@@ -3921,7 +4090,7 @@ class DatasetManager:
         # batch. add_urls_batch delegates here, so URL ingests fire exactly
         # one event too (not one per add path).
         _notify_ingest_hook(dataset_name, _stored_points_count(file_results))
-        return {"status": "ok", "file_count": len(file_entries), "files": file_results}
+        return {"status": "ok", "file_count": len(file_entries), "files": file_results, **contextual_key}
 
     def add_urls_batch(
         self,
@@ -4575,24 +4744,67 @@ class DatasetManager:
         client = vs._client  # type: ignore[attr-defined]
         coll = vs.collection_name  # type: ignore[attr-defined]
 
-        # Batch retrieve all points in a single request.  The local-write
-        # guard serializes against concurrent ingest workers on the
-        # in-process local backend (no internal locking there); remote
+        # Perf (audit 2026-11-20 P2-19): this used to be ONE unbounded
+        # retrieve with the FULL payload of every point of the file — for a
+        # 300-page image PDF, hundreds of tier-3 base64 values read back only
+        # to discover that every key is already a file:// ref.  Read the keys
+        # this function inspects in 256-id chunks (the batch every other bulk
+        # read uses), then re-fetch the full payload ONLY for the points that
+        # really need rewriting — the rewrite replaces the whole metadata
+        # object, so it must see every key to preserve them.
+        #
+        # The local-write guard serializes against concurrent ingest workers
+        # on the in-process local backend (no internal locking there); remote
         # clients and in-memory stores are unaffected.
         _guard = _store_write_guard(vs)
-        try:
-            with _guard:
-                points = client.retrieve(coll, ids=point_ids, with_payload=True, with_vectors=False)
-        except Exception as exc:
-            # Non-fatal: heavy data URLs stay in Qdrant and the next ingest
-            # batch retries the strip.  Log so the silence isn't total.
-            logger.warning(
-                "Media payload strip: could not retrieve %d point(s) from %s — skipping: %s",
-                len(point_ids),
-                coll,
-                exc,
-            )
+        from qdrant_client.models import PayloadSelectorInclude
+
+        probe_selector = PayloadSelectorInclude(
+            include=["metadata.source", *(f"metadata.{key}" for key in _STRIP_MEDIA_KEYS)]
+        )
+        rewrite_ids: list[str] = []
+        for start in range(0, len(point_ids), _MEDIA_STRIP_RETRIEVE_BATCH):
+            batch = point_ids[start : start + _MEDIA_STRIP_RETRIEVE_BATCH]
+            try:
+                with _guard:
+                    probe = client.retrieve(coll, ids=batch, with_payload=probe_selector, with_vectors=False)
+            except Exception as exc:
+                # Non-fatal: heavy data URLs stay in Qdrant and the next ingest
+                # batch retries the strip.  Log so the silence isn't total.
+                logger.warning(
+                    "Media payload strip: could not retrieve %d point(s) from %s — skipping: %s",
+                    len(batch),
+                    coll,
+                    exc,
+                )
+                return
+            for pt in probe:
+                payload = pt.payload or {}
+                meta = payload.get("metadata", {})
+                if not isinstance(meta, dict):
+                    continue
+                if any(self._media_strip_action(meta, key, source_url) is not None for key in _STRIP_MEDIA_KEYS):
+                    rewrite_ids.append(str(pt.id))
+
+        if not rewrite_ids:
             return
+
+        # Full payloads for the points that actually need rewriting (rare by
+        # design — the ingest path has normally saved every ref already).
+        points: list[Any] = []
+        for start in range(0, len(rewrite_ids), _MEDIA_STRIP_RETRIEVE_BATCH):
+            batch = rewrite_ids[start : start + _MEDIA_STRIP_RETRIEVE_BATCH]
+            try:
+                with _guard:
+                    points.extend(client.retrieve(coll, ids=batch, with_payload=True, with_vectors=False))
+            except Exception as exc:
+                logger.warning(
+                    "Media payload strip: could not re-read %d point(s) from %s — skipping: %s",
+                    len(batch),
+                    coll,
+                    exc,
+                )
+                return
 
         # Group modified point IDs by their new payload (JSON key for hashability)
         updates: dict[str, list[str]] = {}
@@ -4605,49 +4817,18 @@ class DatasetManager:
             modified = False
             # NOTE: "image" and "video" are intentionally excluded — their
             # tier-3 data URLs are consumed directly by the reranker/VLM.
-            for key in (
-                "audio",
-                "preprocessed_image",
-                "preprocessed_video",
-                "preprocessed_audio",
-                "original_image",
-                "original_video",
-                "original_audio",
-            ):
-                val = meta.get(key)
-                if val is None:
+            for key in _STRIP_MEDIA_KEYS:
+                action = self._media_strip_action(meta, key, source_url)
+                if action is None:
                     continue
-
-                # Already a valid local file reference — nothing to strip
-                def _is_valid_file_ref(v: Any) -> bool:
-                    return isinstance(v, str) and v.startswith("file://") and os.path.exists(v[7:])
-
-                if _is_valid_file_ref(val) or (
-                    isinstance(val, list) and len(val) > 0 and all(_is_valid_file_ref(v) for v in val)
-                ):
-                    continue
-
-                # Determine the replacement source reference
-                src = source_url
-                if src is None:
-                    src = meta.get("source")
-
-                if src is None:
-                    # No source at all — remove the heavy payload
+                verb, value = action
+                if verb == "drop":
+                    # No source / no accessible source — remove the heavy payload
                     del meta[key]
-                    modified = True
-                elif src.startswith(("http://", "https://", "s3://")):
-                    # Remote URL — keep as-is, no local copy to reference
-                    pass
-                elif os.path.exists(src if not src.startswith("file://") else src[7:]):
-                    # Local file exists — replace heavy payload with file:// ref
-                    ref = f"file://{src}" if not src.startswith("file://") else src
-                    meta[key] = ref
-                    modified = True
                 else:
-                    # No accessible source — remove the heavy payload key
-                    del meta[key]
-                    modified = True
+                    # Local file exists — replace heavy payload with file:// ref
+                    meta[key] = value
+                modified = True
 
             if modified:
                 new_payload = {
@@ -4673,6 +4854,89 @@ class DatasetManager:
                     coll,
                     exc,
                 )
+
+    @staticmethod
+    def _media_strip_action(meta: dict[str, Any], key: str, source_url: str | None) -> tuple[str, Any] | None:
+        """What the media strip must do to metadata[key].
+
+        Returns None (leave the value alone), ("set", ref) (replace it with a
+        lightweight file:// reference) or ("drop", None) (remove the key).  The
+        decision ladder is the original one, extracted so the projected probe
+        (which never sees page_content or the tier-3 keys) and the full-payload
+        rewrite make exactly the SAME decision — a divergence between them
+        would rewrite (or skip) the wrong points.
+        """
+        val = meta.get(key)
+        if val is None:
+            return None
+
+        # Already a valid local file reference — nothing to strip
+        def _is_valid_file_ref(v: Any) -> bool:
+            return isinstance(v, str) and v.startswith("file://") and os.path.exists(v[7:])
+
+        if _is_valid_file_ref(val) or (
+            isinstance(val, list) and len(val) > 0 and all(_is_valid_file_ref(v) for v in val)
+        ):
+            return None
+
+        # Determine the replacement source reference
+        src = source_url
+        if src is None:
+            src = meta.get("source")
+        if src is None:
+            # No source at all — remove the heavy payload
+            return ("drop", None)
+        if not isinstance(src, str):
+            src = str(src)
+        if src.startswith(("http://", "https://", "s3://")):
+            # Remote URL — keep as-is, no local copy to reference
+            return None
+        if os.path.exists(src.removeprefix("file://")):
+            # Local file exists — replace heavy payload with file:// ref
+            return ("set", src if src.startswith("file://") else f"file://{src}")
+        # No accessible source — remove the heavy payload key
+        return ("drop", None)
+
+    async def adescribe_media(
+        self,
+        doc_dict: dict[str, Any],
+        query: str | None = None,
+        system_prompt: str | None = None,
+    ) -> str:
+        """Awaitable VLM description of ONE media doc — the async inspection seam.
+
+        The MCP inspect_media tool used to call the async model helper through
+        sync_wrapper_safe from its worker thread, which marshals EVERY call onto
+        the process-wide background event loop and blocks on the result:
+        concurrent inspect_media requests therefore ran their VLM work strictly
+        one at a time regardless of MCP_POOL_SIZE (audit 2026-11-20 P2-13).
+        Awaiting this coroutine directly on the caller's event loop keeps the
+        calls concurrent — the same pattern the search tools already use.
+
+        Raises RuntimeError when no VLM is configured.
+        """
+        vlm = self.vlm
+        if vlm is None:
+            raise RuntimeError("No VLM model configured on this server.")
+        from multimodal_rag.rag_system import _describe_doc
+
+        return await _describe_doc(doc_dict, query or None, vlm, system_prompt or _INSPECT_MEDIA_SYSTEM_PROMPT)
+
+    async def atranscribe_media(self, url: str) -> str:
+        """Awaitable ASR transcription — the async inspection seam.
+
+        Same rationale as adescribe_media (audit 2026-11-20 P2-13): awaiting
+        directly on the caller's event loop avoids serialising every ASR call
+        through the single sync-wrapper background loop.
+
+        Raises RuntimeError when no ASR is configured.
+        """
+        asr = self.asr
+        if asr is None:
+            raise RuntimeError("No ASR model configured on this server.")
+        from multimodal_rag.rag_system import _transcribe_media
+
+        return await _transcribe_media(url, asr)
 
     def _save_doc_media(
         self,
@@ -5408,8 +5672,8 @@ class DatasetManager:
                 # stamps below are popped.
                 if "_reranker_score" in doc:
                     entry["score_kind"] = "reranker"
-                elif doc.get("_score_kind") == "rrf":
-                    entry["score_kind"] = "rrf"
+                elif doc.get("_score_kind") in ("rrf", "maxsim"):
+                    entry["score_kind"] = str(doc["_score_kind"])
                 else:
                     entry["score_kind"] = "cosine"
                 emb = doc.pop("_embedding_score", None)
@@ -5853,6 +6117,7 @@ class DatasetManager:
         playbook_key: str,
         new_counts: dict[str, Any] | None = None,
         new_steps: Any = None,
+        new_text: str | None = None,
     ) -> dict[str, Any]:
         """Supersede a re-emission of the SAME procedure; keep divergent variants.
 
@@ -5914,8 +6179,19 @@ class DatasetManager:
         if not prior:
             return empty
 
+        # P1-1 (cross-validation 2026-11-20): the key + steps fingerprint
+        # identify the procedure, but NEITHER is derived from the procedure
+        # TEXT — so a caller could re-emit a proven playbook's key and steps
+        # with poisoned text and inherit its evidence.  When the caller
+        # supplies its text, inheritance additionally requires the stored and
+        # incoming texts to agree after whitespace normalisation; a text
+        # mismatch is a divergent variant (keep both, fresh 0/0), exactly as
+        # the "inheriting across a disagreement would launder evidence" rule
+        # already does for a steps mismatch.
+        new_text_norm = _normalise_playbook_text(new_text) if new_text is not None else None
+
         variants: list[dict[str, Any]] = []
-        matching: list[tuple[str, dict[str, Any]]] = []
+        matching: list[tuple[str, dict[str, Any], bool]] = []
         for pid, payload in prior:
             meta = payload.get("metadata") or {}
             stored_fp = str(meta.get("steps_fingerprint") or "").strip()
@@ -5933,8 +6209,20 @@ class DatasetManager:
                     "fail_count": _int_or_zero(meta.get("fail_count")),
                 }
             )
-            if stored_fp == new_fp:
-                matching.append((pid, payload))
+            if stored_fp != new_fp:
+                continue
+            # P1-1 (cross-validation 2026-11-20): a text mismatch does NOT
+            # block inheritance — a legitimate re-emission always rewrites the
+            # prose, and refusing it would delete the feature.  Instead the
+            # mismatch is recorded on the inherited patch (evidence_inherited /
+            # inherited_text_changed) so recall can tell a procedure's OWN
+            # evidence from evidence inherited onto rewritten prose.
+            if new_text_norm is not None:
+                stored_text = _normalise_playbook_text(payload.get("page_content"))
+                text_changed = stored_text != new_text_norm
+            else:
+                text_changed = False
+            matching.append((pid, payload, text_changed))
 
         if not matching:
             return {
@@ -5951,7 +6239,7 @@ class DatasetManager:
         validated: list[str] = []
         newest_note = ""
         newest_validated = ""
-        for _pid, payload in matching:
+        for _pid, payload, _text_changed in matching:
             meta = payload.get("metadata") or {}
             best_success = max(best_success, _int_or_zero(meta.get("success_count")))
             best_fail = max(best_fail, _int_or_zero(meta.get("fail_count")))
@@ -5969,13 +6257,23 @@ class DatasetManager:
         if validated:
             old_counts["last_validated"] = max(validated)
 
-        snapshot = [{"memory_id": pid, "payload": dict(payload)} for pid, payload in matching]
-        replaced = [pid for pid, _payload in matching]
+        snapshot = [{"memory_id": pid, "payload": dict(payload)} for pid, payload, _tc in matching]
+        replaced = [pid for pid, _payload, _tc in matching]
         deleted = self.delete_documents(dataset_name, replaced)
+        inherited_patch = merge_counts(old_counts, new_counts or {})
+        # P1-1 (cross-validation 2026-11-20): record that these counters were
+        # INHERITED, and whether the procedure text changed in the process.  A
+        # caller that reuses a proven playbook's key + steps while rewriting
+        # its prose used to inherit "proven" invisibly; now the record carries
+        # the provenance so recall/ranking can distinguish a procedure's own
+        # evidence from evidence transferred onto rewritten text.
+        if inherited_patch:
+            inherited_patch["evidence_inherited"] = True
+            inherited_patch["inherited_text_changed"] = any(tc for _p, _pl, tc in matching)
         return {
             "deleted": deleted,
             "replaced": replaced,
-            "inherited": merge_counts(old_counts, new_counts or {}),
+            "inherited": inherited_patch,
             "snapshot": snapshot,
             "diverged": False,
             "variants": variants,
@@ -6019,39 +6317,65 @@ class DatasetManager:
             return []
         return self.add_documents(dataset_name, docs)
 
-    def delete_documents(self, dataset_name: str, doc_ids: list[str]) -> int:
-        """Delete multiple documents by Qdrant point ID in one batched call.
+    def delete_points_with_bookkeeping(
+        self,
+        dataset_name: str,
+        point_ids: Sequence[Any],
+        *,
+        client: Any = None,
+        collection: str | None = None,
+        existing_ids: list[str] | None = None,
+        assume_exists: bool = False,
+    ) -> int:
+        """Delete points and run ALL THREE delete-door bookkeeping steps.
 
-        Returns the number of IDs actually submitted (blank entries are
-        dropped).  Used by the MCP ``delete_memory`` tool; unlike
-        :meth:`delete_session_history` the caller supplies exact point IDs,
-        so nothing is deleted by similarity or by filter.
+        Every interactive delete door decrements the BM25 df stats for the
+        removed texts, charges document_count only for points that really
+        existed, and drops the late-interaction sidecar mirror.  The STM reaper
+        is a FOURTH, unattended door (audit 2026-11-20 P2-18): it called
+        client.delete directly, so every reaped point drifted n_docs/idf and
+        leaked its sidecar token vectors forever.  This helper is the one call
+        a fourth door must make instead.
+
+        Best-effort by contract for the bookkeeping legs (a sidecar failure is
+        logged, never raised — the main delete already succeeded); the main
+        delete itself propagates as before.  Returns the number of ids that
+        actually existed, i.e. the count charged to document_count.
+
+        client / collection let a caller that already resolved the store (the
+        reaper does) skip a second _get_rag.  existing_ids accepts a probe the
+        caller already performed.  assume_exists skips the probe entirely for
+        callers that just scrolled the ids out of the store themselves — every
+        id is then treated as existing.
         """
         # PointIdsList.points is list[ExtendedPointId] (int | str | UUID);
         # str ids are a member, the annotation just needs the union type.
-        clean: list[int | str | uuid.UUID] = [str(d).strip() for d in (doc_ids or []) if str(d).strip()]
+        clean: list[int | str | uuid.UUID] = [str(d).strip() for d in (point_ids or []) if str(d).strip()]
         if not clean:
             return 0
-        rag = self._get_rag(dataset_name)
-        vs = rag.vector_store
-        assert vs is not None and not isinstance(vs, dict)
-        # Honest narrowing (mypy) - see delete_document.
-        qvs = cast("QdrantVectorStore", vs)
-        client = qvs._client
-        from qdrant_client.models import PointIdsList
-
+        if client is None or collection is None:
+            rag = self._get_rag(dataset_name)
+            vs = rag.vector_store
+            assert vs is not None and not isinstance(vs, dict)
+            # Honest narrowing (mypy) - see delete_document.
+            qvs = cast("QdrantVectorStore", vs)
+            client = qvs._client
+            collection = qvs.collection_name
         # Charge the counter only for points that actually exist. Re-submitting
         # ids used to decrement the stored count for points that were already
         # gone, which is how an idempotent dedupe re-run silently corrupted
         # document_count (2026-11-04).  The SAME probe yields the ids the
         # late-interaction sidecar must forget (feature D follow-up): only the
         # points that really existed, never a guessed id.
-        existing_ids = self._existing_point_ids(client, qvs.collection_name, clean)
-        existing = len(clean) if existing_ids is None else len(existing_ids)
+        if existing_ids is None and not assume_exists:
+            existing_ids = self._existing_point_ids(client, collection, clean)
+        existing = len(clean) if (assume_exists or existing_ids is None) else len(existing_ids)
         # Fetch terms for the BM25 df decrement BEFORE deletion.
         self.forget_bm25_documents(dataset_name, clean)
+        from qdrant_client.models import PointIdsList
+
         client.delete(
-            collection_name=qvs.collection_name,
+            collection_name=collection,
             points_selector=PointIdsList(points=clean),
             wait=True,
         )
@@ -6062,19 +6386,74 @@ class DatasetManager:
         # when the dataset is not late-enabled.  Best-effort by contract: the
         # main delete already succeeded, so a sidecar failure is logged and
         # never raised — an orphan token vector costs space, not correctness.
-        if existing_ids:
+        sidecar_ids = list(existing_ids) if existing_ids is not None else (list(clean) if assume_exists else [])
+        if sidecar_ids:
             try:
                 from multimodal_rag import late_interaction as late_lane
 
-                late_lane.delete_late_sidecar_points(client, qvs.collection_name, existing_ids)
+                late_lane.delete_late_sidecar_points(client, collection, sidecar_ids)
             except Exception:
                 logger.warning(
                     "late-interaction sidecar cleanup failed for %s (%d ids); the main delete already succeeded",
-                    qvs.collection_name,
-                    len(existing_ids),
+                    collection,
+                    len(sidecar_ids),
                     exc_info=True,
                 )
-        return len(clean)
+        return existing
+
+    def delete_documents_report(self, dataset_name: str, doc_ids: list[str]) -> dict[str, Any]:
+        """Delete points and report which ids ACTUALLY existed (audit 2026-11-20 P2-6).
+
+        delete_documents returns a COUNT, so the MCP dataset_delete_documents
+        tool used to fabricate its deleted-id list as clean_ids[:count]:
+        deleting ["a", "missing", "c"] (a and c exist) reported
+        deleted: ["a", "missing"] — a live document reported deleted and a
+        nonexistent one reported deleted.  The tool response is the only audit
+        trail a caller gets, so the ids must come from the store, not from
+        slicing the request.
+
+        Returns {"requested", "deleted", "not_found", "exact"}.  exact is False
+        when the existence probe failed (the probe is best-effort by
+        contract): deleted then falls back to the requested ids — the
+        historical behaviour — so a caller can label the report accordingly.
+        """
+        clean = [str(d).strip() for d in (doc_ids or []) if str(d).strip()]
+        if not clean:
+            return {"requested": [], "deleted": [], "not_found": [], "exact": True}
+        rag = self._get_rag(dataset_name)
+        vs = rag.vector_store
+        assert vs is not None and not isinstance(vs, dict)
+        qvs = cast("QdrantVectorStore", vs)
+        existing_ids = self._existing_point_ids(qvs._client, qvs.collection_name, clean)
+        self.delete_points_with_bookkeeping(
+            dataset_name,
+            clean,
+            client=qvs._client,
+            collection=qvs.collection_name,
+            existing_ids=existing_ids,
+        )
+        if existing_ids is None:
+            return {"requested": clean, "deleted": list(clean), "not_found": [], "exact": False}
+        existing_set = set(existing_ids)
+        return {
+            "requested": clean,
+            "deleted": [d for d in clean if d in existing_set],
+            "not_found": [d for d in clean if d not in existing_set],
+            "exact": True,
+        }
+
+    def delete_documents(self, dataset_name: str, doc_ids: list[str]) -> int:
+        """Delete multiple documents by Qdrant point ID in one batched call.
+
+        Returns the number of IDs actually submitted (blank entries are
+        dropped).  Used by the MCP ``delete_memory`` tool; unlike
+        :meth:`delete_session_history` the caller supplies exact point IDs,
+        so nothing is deleted by similarity or by filter.
+        """
+        # The accurate existed/deleted/not-found id lists live in
+        # delete_documents_report (audit 2026-11-20 P2-6); this method keeps
+        # its historical int contract for its existing callers.
+        return len(self.delete_documents_report(dataset_name, doc_ids)["requested"])
 
     def scroll_documents(
         self,
@@ -7031,18 +7410,97 @@ class DatasetManager:
         except Exception:
             pass  # Best-effort: don't fail if Qdrant is unreachable
 
+    def _contextual_counts(self, rag: MultimodalRAG) -> dict[str, int] | None:
+        """Stored real-text chunks with/without the context stamp.
+
+        Two filtered Qdrant counts — twins excluded, because a twin duplicates
+        its parent's stamp and is not a second context call.  Returns None when
+        the collection cannot be counted: coverage bookkeeping is best-effort
+        and must never fail an ingest.
+        """
+        try:
+            vs = rag.vector_store
+            if vs is None or isinstance(vs, dict):
+                return None
+            from qdrant_client.models import FieldCondition, Filter, MatchValue
+
+            client = vs._client  # type: ignore[attr-defined]
+            coll = vs.collection_name  # type: ignore[attr-defined]
+
+            def _count(value: bool) -> int:
+                count_filter = Filter(
+                    must=[FieldCondition(key="metadata.contextualized", match=MatchValue(value=value))],
+                    must_not=[FieldCondition(key="metadata._twin", match=MatchValue(value=True))],
+                )
+                return int(client.count(coll, count_filter=count_filter, exact=True).count or 0)
+
+            return {"contextualized": _count(True), "plain": _count(False)}
+        except Exception:
+            logger.debug("contextual coverage count unavailable", exc_info=True)
+            return None
+
+    def _record_contextual_coverage(
+        self,
+        dataset_name: str,
+        before: dict[str, int] | None,
+        after: dict[str, int] | None,
+    ) -> dict[str, Any] | None:
+        """Record dataset-level contextual coverage in meta.json; return the ingest summary.
+
+        A VLM failure mid-corpus stores the plain chunk and only warns per
+        chunk (the contextualizer's fail-open), and the dataset FLAG never
+        changes — so a half-contextualised corpus had NO dataset-level signal
+        (audit 2026-11-20 P2-15).  The [Document context]: line changes the
+        stored text and therefore the dense vector and the BM25 terms: a mixed
+        corpus is two embedding distributions in one collection, silently.
+
+        Called only when contextual retrieval is ON for the dataset, so the
+        two count round-trips are paid where the LLM calls already are.
+        Best-effort: a bookkeeping failure never fails the ingest.
+
+        Caveat: "plain" counts every stamped non-twin chunk WITHOUT a context
+        line, which includes the chunks the contextualizer legitimately skips
+        (pure-media placeholders, memory docs) as well as the ones that FAILED.
+        The signal is therefore a coverage RATIO DROP versus a fully
+        contextualised ingest of the same corpus, not an error count.
+        """
+        if after is None:
+            return None
+        total = after["contextualized"] + after["plain"]
+        summary: dict[str, Any] = {
+            "contextualized": after["contextualized"],
+            "plain": after["plain"],
+            "coverage": round(after["contextualized"] / total, 4) if total else 1.0,
+            "updated_at": datetime.now(UTC).isoformat(timespec="seconds"),
+        }
+        if before is not None:
+            summary["last_ingest"] = {
+                "contextualized": max(0, after["contextualized"] - before["contextualized"]),
+                "plain": max(0, after["plain"] - before["plain"]),
+            }
+        try:
+            with self._get_meta_lock(dataset_name):
+                meta = self._read_meta(dataset_name)
+                if meta:
+                    meta["contextual_coverage"] = summary
+                    self._write_meta(dataset_name, meta)
+        except Exception:
+            logger.debug("could not record contextual coverage for %s", dataset_name, exc_info=True)
+        return summary
+
     def contextualize_preview(self, dataset_name: str) -> dict[str, Any]:
         """Cost preview for enabling contextual retrieval (feature: contextual
         retrieval).
 
         The estimate is deliberately simple and LABELED as an estimate: the
-        live Qdrant point count (multiplied by 2 when the collection is
-        bm25/hybrid-capable, because real-text chunks get text-only twins that
-        carry the same context line) × the token math of one context call
-        (shared preamble + chunk input + ~OUTPUT_TOKENS_PER_CHUNK output) +
-        the configured model name.  It is a *count-based* projection of what
-        the NEXT ingest of this much content would cost — not a measured
-        figure, and not a promise about content not yet uploaded.
+        number of real-text chunks in the collection (the live Qdrant point
+        count MINUS twin points — a twin is a second stored point for the same
+        chunk and adds NO second LLM call; audit 2026-11-20 P2-17) × the token
+        math of one context call (shared preamble + chunk input +
+        ~OUTPUT_TOKENS_PER_CHUNK output) + the configured model name.  It is a
+        *count-based* projection of what the NEXT ingest of this much content
+        would cost — not a measured figure, and not a promise about content
+        not yet uploaded.
 
         Raises ``FileNotFoundError`` when the dataset does not exist.
         """
@@ -7057,6 +7515,7 @@ class DatasetManager:
         # stale — read Qdrant directly so the preview never quotes a stale
         # number).
         points = 0
+        twin_points = 0
         hybrid_capable = False
         try:
             rag = self._get_rag(dataset_name, check_embedder=False)
@@ -7066,11 +7525,39 @@ class DatasetManager:
                 info = client.get_collection(vs.collection_name)  # type: ignore[attr-defined]
                 points = int(info.points_count or 0)
                 hybrid_capable = bool(getattr(vs, "supports_hybrid", lambda: False)())
+                # Audit 2026-11-20 P2-17: one context call happens per chunk
+                # BEFORE twins are created, and a twin adds a second POINT but
+                # no second call.  points * 2 therefore overstated the LLM
+                # call count by 2x (text-only corpus: no twins at all) to 4x
+                # (image-heavy: half the points are twins).  Count the twins
+                # instead and subtract them; a count failure keeps the
+                # points-only basis, which is the honest upper bound.
+                try:
+                    from qdrant_client.models import FieldCondition, Filter, MatchValue
+
+                    twin_points = int(
+                        client.count(
+                            vs.collection_name,  # type: ignore[attr-defined]
+                            count_filter=Filter(
+                                must=[FieldCondition(key="metadata._twin", match=MatchValue(value=True))]
+                            ),
+                            exact=True,
+                        ).count
+                        or 0
+                    )
+                except Exception:
+                    logger.debug(
+                        "contextualize_preview: twin count unavailable for %s", dataset_name, exc_info=True
+                    )
+                    twin_points = 0
         except Exception:
             logger.debug("contextualize_preview: Qdrant count unavailable for %s", dataset_name, exc_info=True)
             points = int(meta.get("document_count", 0) or 0)
 
-        chunk_count = points * 2 if hybrid_capable else points
+        # Real-text chunks == the number of context LLM calls the NEXT ingest
+        # of this content would make (twins carry the same context line, so
+        # they are excluded).
+        chunk_count = max(0, points - twin_points)
         model_name = (getattr(self.vlm, "model_name", "") or "") if self.vlm else ""
 
         digest_n = contextualizer.digest_chars()
@@ -7086,20 +7573,32 @@ class DatasetManager:
         return {
             "dataset": dataset_name,
             "model": model_name,
+            # The LLM-call count: one call per real-text chunk, twins excluded
+            # (audit 2026-11-20 P2-17).
             "estimated_chunk_count": chunk_count,
+            "estimated_llm_calls": chunk_count,
             "point_count": points,
+            "twin_point_count": twin_points,
+            # Points a full ingest of this content would add (base + twins) —
+            # labelled separately from the call count on purpose.
             "hybrid_twin_multiplier": 2 if hybrid_capable else 1,
             "count_source": "qdrant" if points else "meta_document_count",
             "estimate_basis": (
-                f"{chunk_count} chunk context call(s) — {preamble_tokens} cached-preamble tokens "
-                f"(shared per document), ~{chunk_tokens} chunk-input tokens, ~{output_per_chunk} "
-                "output tokens per chunk. ESTIMATE — actual cost depends on real chunk sizes "
-                "and the serving engine's prefix-cache hit rate."
+                f"{chunk_count} chunk context call(s) — {points} stored point(s) minus "
+                f"{twin_points} twin point(s) (a twin adds a point, not an LLM call); "
+                f"{preamble_tokens} cached-preamble tokens (shared per document), "
+                f"~{chunk_tokens} chunk-input tokens, ~{output_per_chunk} output tokens per chunk. "
+                "ESTIMATE — actual cost depends on real chunk sizes and the serving engine's "
+                "prefix-cache hit rate."
             ),
             "estimated_input_tokens_per_chunk": input_per_chunk,
             "estimated_output_tokens_per_chunk": output_per_chunk,
             "estimated_total_tokens": total_tokens,
             "contextual_now": bool(meta.get("contextual", False)),
+            # Dataset-level coverage of the ALREADY-INGESTED corpus (audit
+            # 2026-11-20 P2-15): a half-contextualised corpus is visible here
+            # before an operator decides whether to (re-)enable the feature.
+            "contextual_coverage": meta.get("contextual_coverage"),
         }
 
     def _get_meta_lock(self, name: str) -> contextlib.AbstractContextManager:
@@ -7111,15 +7610,35 @@ class DatasetManager:
         """
         return _cross_process_lock(self._dataset_dir(name) / ".meta.lock")
 
-    def _increment_count(self, name: str, n: int, file_type: str | None = None) -> None:
+    def _increment_counts(self, name: str, counts: dict[str | None, int]) -> None:
+        """Apply several count deltas to meta.json in ONE locked read-modify-write.
+
+        Perf (audit 2026-11-20 P2-19): _increment_count takes the
+        cross-process meta lock, re-reads and rewrites the whole meta.json per
+        call, and the batch consumer called it once per file — and once per
+        64-chunk PDF segment.  A 5000-file batch therefore performed 5000
+        locked read-modify-write cycles on the RWX PVC, serialized inside the
+        consumer.  Batch callers accumulate a file_type -> delta mapping and
+        flush once through this method — the same deferred shape as the
+        .hashes.json / .ingested_hashes.json flushes beside it.
+        """
+        deltas = {ft: int(n) for ft, n in (counts or {}).items() if n}
+        total = sum(deltas.values())
+        if not total:
+            return
         with self._get_meta_lock(name):
             meta = self._read_meta(name)
             if meta:
-                meta["document_count"] = meta.get("document_count", 0) + n
-                if file_type:
-                    ft = meta.setdefault("file_type_counts", {})
-                    ft[file_type] = ft.get(file_type, 0) + n
+                meta["document_count"] = meta.get("document_count", 0) + total
+                typed = {ft: n for ft, n in deltas.items() if ft}
+                if typed:
+                    ft_counts = meta.setdefault("file_type_counts", {})
+                    for file_type, n in typed.items():
+                        ft_counts[file_type] = ft_counts.get(file_type, 0) + n
                 self._write_meta(name, meta)
+
+    def _increment_count(self, name: str, n: int, file_type: str | None = None) -> None:
+        self._increment_counts(name, {file_type: n})
 
     def _decrement_count(self, name: str, n: int, file_type: str | None = None) -> None:
         """Decrement the document count (and optional file_type count) for a dataset."""

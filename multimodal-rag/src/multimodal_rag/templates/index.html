@@ -2611,7 +2611,14 @@ async function searchDataset() {
       const _scoreParts = [`#${i + 1} · score: ${r.score}`];
       if (_kind === 'reranker') _scoreParts.push('(reranker)');
       else if (_kind === 'rrf') _scoreParts.push('(rrf rank fusion)');
-      if (r.retrieval_score !== undefined) _scoreParts.push(`(rrf: ${r.retrieval_score})`);
+      // P1-9 (audit 2026-11-20): a late-interaction rerank replaces the score
+      // with a MaxSim (a mean of per-token cosines), which is neither rank
+      // arithmetic nor a plain embedding similarity — label it as its own lane
+      // instead of falling through to the embedding branch.
+      else if (_kind === 'maxsim') _scoreParts.push('(late-interaction maxsim)');
+      if (r.retrieval_score !== undefined) {
+        _scoreParts.push(`(${_kind === 'maxsim' ? 'pre-rerank maxsim' : 'rrf'}: ${r.retrieval_score})`);
+      }
       if (r.embedding_score !== undefined) _scoreParts.push(`(embedding: ${r.embedding_score})`);
       if (r.reranker_score !== undefined && r.score !== r.reranker_score) _scoreParts.push(`(reranker: ${r.reranker_score})`);
       return `<div class="result-item" style="position:relative">

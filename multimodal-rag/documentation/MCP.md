@@ -2,7 +2,7 @@
 
 How to connect any MCP-compatible client (opencode, Claude Desktop, Open WebUI, etc.) to the Multimodal RAG server's MCP sidecar.
 
-> **See also:** [MEMORY.md](MEMORY.md) for long-term memory configuration (which uses a specialised two-connection pattern on top of the basics here), [DEPLOYMENT.md](DEPLOYMENT.md) for cluster
+> **See also:** [MEMORY.md](MEMORY.md) for long-term memory configuration — § 2 is the preferred path (the gateway session distiller); the two-connection client pattern is legacy only (§ 4). [DEPLOYMENT.md](DEPLOYMENT.md) for cluster
 > deployment, [FEATURES.md](FEATURES.md) for the deep technical reference.
 
 ---
@@ -95,7 +95,7 @@ If the cluster ingress uses `oauth2-proxy` (EZUA), include a bearer token in the
 
 > **Read-only grants (D26):** when the caller's key carries mode ACLs (`RAG_DATASET_ACLS` token form `name:ds1:ro` or an overlay `{"name": …, "mode": "ro"}`), the write tools — `dataset_add_documents`, `dataset_delete_documents`, `dataset_replace_document`, `add_memory`, `delete_memory`, `forget_session`, `record_playbook_outcome`, `consolidate_memories` (only when applying), `set_late_interaction` — require an **rw** grant for the target dataset: an ro (or ro-only) dataset refuses with a clear `ToolError`; read tools are unchanged.
 
-¹ The memory tools resolve `dataset_name` from the `X-Memory-Dataset` header → the caller's ★ binding → `RAG_MEMORY_DEFAULT` → `MEMORY_DATASET` (an explicit `dataset_name` argument is honoured only when nothing was bound — a disagreeing one is refused), and `password` from an explicit argument → the `X-Dataset-Password` header → the saved selection → `RAG_MEMORY_PASSWORD` — see [MEMORY.md](MEMORY.md).
+¹ The memory tools resolve `dataset_name` from the `X-Memory-Dataset` header → the caller's ★ binding → the `MEMORY_DATASET` env → an explicit `dataset_name` argument (honoured only when nothing above resolved — a disagreeing one is refused), and `password` from an explicit argument → the `X-Dataset-Password` header → the saved selection → `RAG_MEMORY_PASSWORD` — see [MEMORY.md](MEMORY.md) § 2.3. `RAG_MEMORY_DEFAULT` is rendered by the chart but never read.
 
 ### `search_dataset` example
 
@@ -139,7 +139,7 @@ If the calling LLM doesn't support a modality (set via `base_llm_modalities`), r
 }
 ```
 
-All 21 tools are exposed on every connection. The client (or its `tools` config) can disable specific tools it doesn't want the model to see.
+All 25 tools are exposed on every connection. The client (or its `tools` config) can disable specific tools it doesn't want the model to see.
 
 ### 3.2 opencode (unified single connection, 2026-10)
 
@@ -164,15 +164,15 @@ The historical two-connection pattern existed to keep the memory **password** ou
 }
 ```
 
-The full template is at [`opencode.jsonc`](opencode.jsonc). The agent policy (when to recall / write) is in [`AGENTS.md`](AGENTS.md). See [MEMORY.md](MEMORY.md) § 2 for the one-time /access selection that replaces the env headers.
+The full template is at [`harness_memory_features/opencode.jsonc`](harness_memory_features/opencode.jsonc). The agent policy (when to recall / write) is in [`AGENTS.md`](AGENTS.md). See [MEMORY.md](MEMORY.md) § 2 for the one-time /access selection that replaces the env headers.
 
-> **Legacy (key-unconfigured single-user) deployments** — or if you prefer explicit headers — the two-connection pattern still works byte-for-byte: `rag-memory` with `X-Memory-Dataset: {env:RAG_MEMORY_DATASET}` + `X-Dataset-Password: {env:RAG_MEMORY_PASSWORD}` headers, `rag-knowledge` with the bearer only, and the `tools:` disable-list splitting the namespaces (memory tools off on rag-knowledge, dataset tools off on rag-memory). Keep `Authorization` OUT of rag-memory's env headers in that mode only if the deployment has no keys configured; with keys/OIDC configured the memory connection ALSO needs the bearer (an unauthenticated write 401s — D20 fail-closed).
+> **Legacy (key-unconfigured single-user) deployments** — or if you prefer explicit headers — the two-connection pattern still works byte-for-byte: `rag-memory` with `X-Memory-Dataset: {env:RAG_MEMORY_DATASET}` + `X-Dataset-Password: {env:RAG_MEMORY_PASSWORD}` headers, `rag-knowledge` with the bearer only, and the `tools:` disable-list splitting the namespaces (memory tools off on rag-knowledge, dataset tools off on rag-memory). In that keyless mode the anonymous identity's ONLY grant is the `MEMORY_DATASET` env dataset, so the pattern works only where that dataset is the granted one — an `X-Memory-Dataset` header naming any other dataset is refused by the ACL gate (use a per-user key or OIDC for anything else). Keep `Authorization` OUT of rag-memory's env headers in that mode only if the deployment has no keys configured; with keys/OIDC configured the memory connection ALSO needs the bearer (an unauthenticated write 401s — D20 fail-closed).
 >
 > **Verify after connecting:** run `opencode mcp list` — the connection should appear and tool calls should resolve. A 401 means the bearer is stale/absent; an "No memory dataset specified" ToolError means the identity has no ★ binding and no header supplied.
 
 ### 3.3 Open WebUI
 
-OWUI does **not** use MCP for memory — the filter handles recall/write via the RAG REST API directly (see [MEMORY.md](MEMORY.md) § 4). To let OWUI search knowledge datasets via MCP, attach the MCP server to the model in **Admin Panel → Models → (your model) → Connections / Tools**.
+OWUI does **not** use MCP for memory — the filter handles recall/write via the RAG REST API directly (see [MEMORY.md](MEMORY.md) § 4.2). To let OWUI search knowledge datasets via MCP, attach the MCP server to the model in **Admin Panel → Models → (your model) → Connections / Tools**.
 
 ### 3.4 stdio transport (local development)
 

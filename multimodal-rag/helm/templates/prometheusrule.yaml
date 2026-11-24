@@ -1,0 +1,70 @@
+{{- if and .Values.metrics.prometheusRule .Values.metrics.serviceMonitor }}
+{{- /* P3 (2026-11-20 audit): alert pack for the existing ServiceMonitor —
+       there was a scrape and NO alert on it in any chart.  Expressions key
+       off the kube-endpoint labels the Prometheus Operator attaches to the
+       scrape (namespace, pod) and the app\u0027s own /metrics counters (names
+       cross-checked against src/multimodal_rag/utils/metrics.py:
+       rag_http_requests_total{route,method,status},
+       rag_qdrant_ops_total{op,error="0"|"1"}).  Rendered ONLY when BOTH
+       metrics.prometheusRule and metrics.serviceMonitor are on — the alerts
+       are meaningless without the scrape, and the default render stays
+       byte-identical.  Thresholds are deliberately conservative starting
+       points; tune per site after a week of real traffic. */ -}}
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ .Values.deployment.name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app: {{ .Values.deployment.appName }}
+spec:
+  groups:
+    - name: {{ .Values.deployment.name }}-availability
+      rules:
+        - alert: RagApiTargetDown
+          expr: up{namespace="{{ .Release.Namespace }}", pod=~"{{ .Values.deployment.name }}-.*"} == 0
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: >-
+              {{ .Values.deployment.name }} API scrape target down for 5m
+              (namespace {{ .Release.Namespace }}).
+        - alert: RagApiScrapeAbsent
+          expr: absent(up{namespace="{{ .Release.Namespace }}", pod=~"{{ .Values.deployment.name }}-.*"})
+          for: 15m
+          labels:
+            severity: critical
+          annotations:
+            summary: >-
+              No up-series for {{ .Values.deployment.name }} at all — the
+              ServiceMonitor selector drifted, the pod is gone, or the scrape
+              dies SILENTLY (an unlisted scraper namespace looks exactly like
+              this; check Prometheus targets).
+    - name: {{ .Values.deployment.name }}-app-metrics
+      rules:
+        - alert: RagApiHTTP5xxRateHigh
+          expr: >-
+            sum(rate(rag_http_requests_total{status=~"5.."}[10m]))
+            / clamp_min(sum(rate(rag_http_requests_total[10m])), 0.001) > 0.05
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: >-
+              More than 5% of {{ .Values.deployment.name }} API responses were
+              5xx for 10m (includes the middleware exception path that always
+              reports status=500).
+        - alert: RagQdrantOpErrorRateHigh
+          expr: >-
+            sum(rate(rag_qdrant_ops_total{error="1"}[15m]))
+            / clamp_min(sum(rate(rag_qdrant_ops_total[15m])), 0.001) > 0.1
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: >-
+              More than 10% of {{ .Values.deployment.name }} qdrant operations
+              errored for 15m — check the qdrant StatefulSet health, its PVC
+              and the network path.
+{{- end }}

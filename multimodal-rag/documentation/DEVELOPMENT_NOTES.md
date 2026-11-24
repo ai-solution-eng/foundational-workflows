@@ -123,7 +123,7 @@ The flow at query time:
 
 The flow is a bit more complicated (containing splits of video and images) when creating or appending the database. This is summarized in the image below:
 
-<div align="center"><img src="./rag_system_flow-1.png" width="700" alt="Flow diagram"></div>
+<div align="center"><img src="./images/rag_system_flow-1.png" width="700" alt="Flow diagram"></div>
 
 ### Example execution
 

@@ -238,6 +238,8 @@ def test_late_enabled_ingest_without_a_token_embedder_fails_closed(
     # The error is NOT swallowed by the ingest path -- that is the whole point.
     assert len(calls) == 1, "the hook was reached (and raised) instead of being skipped or caught"
     assert calls[0]["written"] is None, "the helper raised before returning a count"
-    assert set(calls[0]["ids"]) == set(rig.all_ids(COLL)), "the main upsert had already written these points"
+    # P1-8 (audit 2026-11-20, sidecar-first): the fail-closed raise now happens
+    # BEFORE the main upsert, so nothing was stored when the hook raised.
+    assert rig.all_ids(COLL) == [], "sidecar-first: nothing stored when the hook fails closed"
     sidecar = f"{COLL}__late"
     assert sidecar not in rig.collection_names() or rig.client.count(sidecar, exact=True).count == 0

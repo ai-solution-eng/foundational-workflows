@@ -2,9 +2,10 @@
   "$schema": "https://opencode.ai/config.json",
 
   // This is a TEMPLATE — copy to your project root (or load via
-  // OPENCODE_CONFIG=documentation/opencode.jsonc) before running opencode.
-  // AGENTS.md is symlinked at the repo root → documentation/AGENTS.md, so
-  // opencode auto-loads it (no "instructions" field needed).
+  // OPENCODE_CONFIG=documentation/harness_memory_features/opencode.jsonc) before
+  // running opencode.
+  // The agent memory policy is documentation/AGENTS.md — copy it into a global
+  // AGENTS.md so every session loads it (no "instructions" field needed).
 
   // ── Multimodal RAG MCP server (2026-10 unified config) ──────────────────
   // ONE connection, ALL tools. Auth is per-IDENTITY, enforced server-side:

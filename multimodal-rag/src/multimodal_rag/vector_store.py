@@ -134,6 +134,53 @@ def _prefetch_depth(k: int) -> int:
     return max(int(k), _prefetch_floor())
 
 
+#: Default cap on candidates SCORED by the late-interaction rerank.
+#: 32 candidates x ~512 doc tokens x 4096 dim is ~250 MiB of transfer and
+#: ~3.3 s of MaxSim; the unbounded pool (fetch_k up to 200) measured 1.6 GiB
+#: and 20.5 s per query (audit 2026-11-20, P1-6).
+_LATE_MAX_CANDIDATES_DEFAULT = 32
+
+
+def _late_max_candidates() -> int:
+    """Candidates per query the MaxSim rerank may score (RAG_LATE_MAX_CANDIDATES).
+
+    Reads the env per call so an operator can retune without a restart; a
+    blank, unparseable or non-positive value falls back to the default
+    rather than raising or removing the bound (a bad env var must not turn
+    the cost cliff back on).  The cap counts the TOP of each query's core
+    order, because that is the order the core lane already ranked; candidates
+    past it keep their core score and order and are stamped "beyond_cap".
+    """
+    raw = (os.environ.get("RAG_LATE_MAX_CANDIDATES") or "").strip()
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return _LATE_MAX_CANDIDATES_DEFAULT
+    return value if value > 0 else _LATE_MAX_CANDIDATES_DEFAULT
+
+
+#: Default byte budget for ONE sidecar upsert request (and, divided by the
+#: worst-case matrix size, for one token-embedder batch).  Qdrant rejects a
+#: request above max_request_size_mb (default 32 MB), and the old fixed
+#: batch_size=32 built a 2.5 GiB body for 2048-token x 4096-dim chunks
+#: (audit 2026-11-20, P1-7).
+_LATE_UPSERT_BYTES_MAX_DEFAULT = 16 * 1024 * 1024
+
+
+def _late_upsert_bytes_max() -> int:
+    """Byte budget for one sidecar upsert request (RAG_LATE_UPSERT_BYTES_MAX).
+
+    Reads the env per call; a blank, unparseable or non-positive value falls
+    back to the default rather than removing the bound.
+    """
+    raw = (os.environ.get("RAG_LATE_UPSERT_BYTES_MAX") or "").strip()
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return _LATE_UPSERT_BYTES_MAX_DEFAULT
+    return value if value > 0 else _LATE_UPSERT_BYTES_MAX_DEFAULT
+
+
 def _stable_tiebreak(items: "list[tuple[Document, float]]") -> "list[tuple[Document, float]]":
     """Order fused results deterministically: score desc, then a content key.
 
@@ -239,6 +286,12 @@ def _twin_identity(meta: dict) -> tuple | None:
     vector_store must not import rag_system (rag_system imports this module).
     Video segments share (source, None, None) and are disambiguated by their
     time window.
+
+    NOT UNIQUE PER CHUNK.  Several producers emit multi-chunk files whose
+    chunks carry only ``source`` (json_processor, xml_processor,
+    table_processor, office_processor, and pdf pages holding 2+ chunks), so
+    distinct chunks of one file share this tuple.  Only a genuine twin pair
+    may be collapsed on it -- see :func:`_twin_collapsible_identities`.
     """
     src = meta.get("source") or ""
     if not src:
@@ -249,6 +302,51 @@ def _twin_identity(meta: dict) -> tuple | None:
         meta.get("chunk_index"),
         (meta.get("timestamp_start"), meta.get("timestamp_end")),
     )
+
+
+def _twin_collapsible_identities(hits: "list[tuple[str, dict, float]]") -> "set[tuple]":
+    """The _twin_identity values in *hits* that may legitimately collapse.
+
+    Restricting the collapse to GENUINE twins is the P0-2 fix (audit
+    2026-11-20).  An identity is collapsible only when
+
+      * at least one hit carrying it is ``_twin``-tagged -- the marker
+        rag_system puts on the text-only / caption representation it creates
+        for a document, and the same marker _dedup_twins keys off; and
+      * at most ONE non-twin hit carries it.  Two or more non-twins under one
+        identity are DISTINCT chunks the tuple failed to disambiguate
+        (json/xml/table/office/pdf producers that emit no ``chunk_index``);
+        collapsing them silently dropped real content -- five chunks of one
+        JSON file came back as ONE survivor -- so that identity is left
+        alone.  rag_system._dedup_twins still removes the true
+        twin-vs-parent duplicate afterwards.
+
+    A hit without a ``source`` never collapses: _twin_identity is None for it.
+    """
+    twins: set[tuple] = set()
+    parents: dict[tuple, int] = {}
+    for _pid, meta, _sim in hits:
+        m = meta or {}
+        ident = _twin_identity(m)
+        if ident is None:
+            continue
+        if m.get("_twin"):
+            twins.add(ident)
+        else:
+            parents[ident] = parents.get(ident, 0) + 1
+    return {ident for ident in twins if parents.get(ident, 0) <= 1}
+
+
+def _collapse_identity(pid: str, meta: dict, collapsible: "set[tuple]") -> tuple:
+    """Collapse key for one hit: its twin identity only when it is genuine.
+
+    Falls back to the point id -- a per-point key that can never merge two
+    different chunks -- for every non-twin hit (P0-2).
+    """
+    ident = _twin_identity(meta or {})
+    if ident is not None and ident in collapsible:
+        return ident
+    return ("__point__", pid)
 
 
 def _rrf_lane_term(pos: int, weight: float, k: int) -> float:
@@ -270,16 +368,23 @@ def collapse_lane_by_twin(
 
     hits is [(point_id, metadata, similarity), ...] in the lane's own order.
     Returns the same shape, order preserved, with at most one entry per
-    _twin_identity: the representative whose similarity is HIGHEST.
+    GENUINE twin identity (see :func:`_twin_collapsible_identities`): the
+    representative whose similarity is HIGHEST.
 
     This is the per-lane half of the fix.  It runs BEFORE fusion, so the lane
     contributes one candidate per document and its rank positions are not
     consumed by a sibling that will only be discarded afterwards.
+
+    Only real twins collapse.  Hits that merely SHARE a _twin_identity --
+    distinct chunks of one json/xml/table/office file, or of one pdf page,
+    none of them ``_twin``-tagged -- are keyed by point id and all survive
+    (P0-2, audit 2026-11-20).
     """
+    collapsible = _twin_collapsible_identities(hits)
     best: dict[tuple, int] = {}
     keep = [True] * len(hits)
     for i, (pid, meta, sim) in enumerate(hits):
-        ident = _twin_identity(meta or {}) or ("__point__", pid)
+        ident = _collapse_identity(pid, meta or {}, collapsible)
         j = best.get(ident)
         if j is None:
             best[ident] = i
@@ -315,10 +420,15 @@ def fuse_lanes_with_twin_collapse(
     dense = collapse_lane_by_twin(dense_hits)
     sparse = collapse_lane_by_twin(sparse_hits)
 
+    # Genuine twin identities are resolved across BOTH lanes: dense may pick
+    # the multimodal parent while sparse picks its text-only twin, and those
+    # two representations must still fuse into ONE document.  Non-twin hits
+    # are keyed by point id and can never merge (P0-2).
+    collapsible = _twin_collapsible_identities(list(dense_hits) + list(sparse_hits))
     entries: dict[tuple, dict] = {}
 
     def _absorb(lane: str, pos: int, pid: str, meta: dict) -> None:
-        ident = _twin_identity(meta or {}) or ("__point__", pid)
+        ident = _collapse_identity(pid, meta or {}, collapsible)
         cur = entries.get(ident)
         if cur is None:
             entries[ident] = {"pid": pid, "meta": meta, "d": None, "s": None}
@@ -348,23 +458,34 @@ def fuse_lanes_with_twin_collapse(
 
 # Payload projection for the fusion WINDOW - the 200-deep per-lane candidate
 # lists.  Only what fusion itself reads is projected: the twin identity key
-# (source / page / chunk_index / time-window) plus page_content, which the
-# deterministic tiebreak uses as its content key.  Everything else a caller
-# eventually needs (tier-3 media refs, file_type, captions, preprocessed
-# paths, ...) is fetched for the <= k SURVIVORS by _refetch_lane_survivors, so
-# the window never drags base64 media or per-chunk metadata across the wire
-# 400 times for a 10-result query (audit 2026-11-10, P1-2).
+# (source / page / chunk_index / time-window).  Everything else a caller
+# eventually needs (page_content, tier-3 media refs, file_type, captions,
+# preprocessed paths, ...) is fetched for the <= k SURVIVORS by
+# _refetch_lane_survivors, so the window never drags base64 media, per-chunk
+# metadata or the full page_content across the wire 400 times for a 10-result
+# query (audit 2026-11-10, P1-2).
+#
+# page_content was the last over-fetch: ~3.2 MiB of text per query for 400
+# window rows, of which the tiebreak only ever read a 200-char prefix - and
+# that prefix is computed AFTER _refetch_lane_survivors restored the real
+# text for the survivors (audit 2026-11-20, P2-19).  Dropping it leaves the
+# window at ~80 KiB.
 #
 # Nested keys work with PayloadSelectorInclude (verified against the pinned
 # qdrant-client 1.19.x - see the note on
 # dataset_manager._SOURCE_SCAN_PAYLOAD_KEYS).
 _LANE_WINDOW_PAYLOAD_KEYS: "tuple[str, ...]" = (
-    "page_content",
     "metadata.source",
     "metadata.page",
     "metadata.chunk_index",
     "metadata.timestamp_start",
     "metadata.timestamp_end",
+    # P0-2 (cross-validation 2026-11-20): the twin MARKER must ride the window.
+    # collapse_lane_by_twin now collapses only identities a _twin-tagged hit
+    # actually carries; without this key every lane hit looks non-twin, so
+    # NOTHING collapses — the false-collapse bug is traded for silent
+    # duplication of every parent/twin pair.
+    "metadata._twin",
 )
 
 
@@ -1302,14 +1423,18 @@ class QdrantVectorStore(VectorStore):
         from multimodal_rag.utils.metrics import SEARCH_HYBRID, observe_qdrant
 
         hybrid = self._fusion_supported is not False and self.supports_hybrid() and bm25_lane.hybrid_search_enabled()
-        requests = self._query_requests(queries, hybrid)
+        use_lanes = hybrid and _twin_collapse_enabled()
+        # Build the legacy single-request (server-side fusion) list ONLY when it
+        # will run: on the default laned path it used to be constructed - one
+        # BM25 sparse-vector build per hybrid query - and then discarded
+        # (audit 2026-11-20, P2-19).
+        requests = [] if use_lanes else self._query_requests(queries, hybrid)
         any_hybrid = any(flag for _, flag in requests)
 
         def _run(reqs: list[Any]) -> list[Any]:
             with observe_qdrant("query_batch_points"):
                 return self._client.query_batch_points(collection_name=self.collection_name, requests=reqs)
 
-        use_lanes = hybrid and _twin_collapse_enabled()
         if use_lanes:
             # Twin-collapsing path: two lane requests per hybrid query, fused
             # client-side so twins are collapsed PER LANE before scoring.
@@ -1663,7 +1788,10 @@ class QdrantVectorStore(VectorStore):
         256 ids), so the cost is bounded by the DISPLAY limit rather than by
         the 200-deep window.  Best-effort: on failure the projected docs stay
         in place (the fused order and scores are already computed and remain
-        valid) and a warning names the degraded fields.
+        valid), a warning names the degraded fields, and the TEXT is still
+        restored by a page_content-only re-read - the window projection does
+        not carry it (audit 2026-11-20, P2-19), and a hit with no text is
+        useless to every downstream consumer.
         """
         ids: list[str] = []
         for q_idx, per_query in enumerate(out):
@@ -1693,6 +1821,7 @@ class QdrantVectorStore(VectorStore):
                 len(ids),
                 exc,
             )
+            self._restore_window_text(ids, out, fused)
             return
         dense_name = self._dense_using()
         for q_idx, per_query in enumerate(out):
@@ -1722,6 +1851,50 @@ class QdrantVectorStore(VectorStore):
                         full.metadata["_embedding_score"] = cos
                 restored.append((full, score))
             out[q_idx] = restored
+
+    def _restore_window_text(
+        self,
+        ids: "list[str]",
+        out: "list[list[tuple[Document, float]]]",
+        fused: "list[bool]",
+    ) -> None:
+        """Best-effort page_content-only re-read after the full re-fetch failed.
+
+        The fusion window projects no page_content (audit 2026-11-20, P2-19),
+        so a failed survivor re-fetch would otherwise hand callers hits with
+        EMPTY text.  One bounded retrieve restores just the text; media refs
+        and every other metadata field stay projected - that is the
+        documented degradation of this path.
+        """
+        if not ids:
+            return
+        from qdrant_client.models import PayloadSelectorInclude
+
+        text_by_id: dict[str, str] = {}
+        try:
+            for start in range(0, len(ids), 256):
+                for pt in self._client.retrieve(
+                    collection_name=self.collection_name,
+                    ids=ids[start : start + 256],
+                    with_payload=PayloadSelectorInclude(include=["page_content"]),
+                    with_vectors=False,
+                ):
+                    text_by_id[str(pt.id)] = (pt.payload or {}).get("page_content", "")
+        except Exception as exc:
+            logger.warning(
+                "Could not restore page_content for %d hybrid survivor(s) after the "
+                "window re-fetch failed - hits keep empty text: %s",
+                len(ids),
+                exc,
+            )
+            return
+        for q_idx, per_query in enumerate(out):
+            if not fused[q_idx]:
+                continue
+            for doc, _score in per_query:
+                text = text_by_id.get(str(doc.metadata.get("_point_id") or ""))
+                if text:
+                    doc.page_content = text
 
     def _batcher(self) -> _QdrantBatcher:
         """Per-event-loop batcher (created lazily, one per running loop)."""
@@ -1848,10 +2021,15 @@ class QdrantVectorStore(VectorStore):
         process and stamp every doc's metadata["_late"]:
 
         - "maxsim"         - reranked; metadata["_late_score"] holds the
-          (mean-form, cosine-bounded) MaxSim score
+          (mean-form, cosine-bounded) MaxSim score, and
+          metadata["_score_kind"] is restamped "maxsim" because the emitted
+          score is no longer the lane's RRF rank arithmetic (P1-9)
         - "missing_tokens" - no sidecar matrix for this point id (ingested
           before enable, or sidecar write failed); doc keeps its original
           dense+BM25 score and is demoted below the rerankable hits
+        - "beyond_cap"     - the candidate sat past RAG_LATE_MAX_CANDIDATES
+          in the core order, so it was deliberately not scored (the P1-6
+          cost bound); doc keeps its core score and order
         - "skipped"        - query carried no text (multimodal query), so
           there are no query token matrices to score with
         - "unavailable"    - late interaction could not be served at all
@@ -1917,13 +2095,18 @@ class QdrantVectorStore(VectorStore):
                 if matrix:
                     q_tokens[i] = matrix
 
-        # Candidate ids only for queries we can actually rerank.
+        # Candidate ids only for queries we can actually rerank, and only the
+        # TOP max_candidates of each core-ordered pool: one MaxSim is
+        # O(query_tokens x doc_tokens) of compute and O(doc_tokens x dim) of
+        # transfer, so an unbounded pool is the 20.5 s / 1.6 GiB per-query
+        # cliff inside the shared Qdrant IO pool (audit 2026-11-20, P1-6).
+        max_candidates = _late_max_candidates()
         ids: list[str] = []
         seen: set[str] = set()
         for q_idx, per_query in enumerate(results):
             if q_idx not in q_tokens:
                 continue
-            for doc, _score in per_query:
+            for doc, _score in per_query[:max_candidates]:
                 pid = str(doc.metadata.get("_point_id") or "")
                 if pid and pid not in seen:
                     seen.add(pid)
@@ -1941,7 +2124,13 @@ class QdrantVectorStore(VectorStore):
             reranked: list[tuple[Document, float]] = []
             scored: list[tuple[float, str, int, Document]] = []
             unscored: list[tuple[int, Document, float]] = []
+            beyond_cap: list[tuple[int, Document, float]] = []
             for pos, (doc, score) in enumerate(per_query):
+                if pos >= max_candidates:
+                    # Not scored: keep the core score and order.  This is the
+                    # cost bound, not a ranking statement (P1-6).
+                    beyond_cap.append((pos, doc, score))
+                    continue
                 pid = str(doc.metadata.get("_point_id") or "")
                 doc_matrix = matrices_by_id.get(pid)
                 if not doc_matrix:
@@ -1953,9 +2142,19 @@ class QdrantVectorStore(VectorStore):
             for maxsim_score, _pid, _pos, doc in scored:
                 doc.metadata["_late"] = "maxsim"
                 doc.metadata["_late_score"] = round(maxsim_score, 4)
+                # The emitted score is now a MaxSim cosine, NOT the lane's
+                # RRF rank arithmetic: relabel it so every consumer that reads
+                # _score_kind reports the scale the number is actually on
+                # (audit 2026-11-20, P1-9).
+                doc.metadata["_score_kind"] = "maxsim"
                 reranked.append((doc, round(maxsim_score, 4)))
             for _pos, doc, score in unscored:
                 doc.metadata["_late"] = "missing_tokens"
+                reranked.append((doc, score))
+            # Core order is score-descending, so appending the beyond-cap tail
+            # keeps it consistent with the missing_tokens block above it.
+            for _pos, doc, score in beyond_cap:
+                doc.metadata["_late"] = "beyond_cap"
                 reranked.append((doc, score))
             out.append(reranked)
         return out
@@ -2022,6 +2221,12 @@ def upsert_late_sidecar_entries(
     ensure_late_sidecar runs first (idempotent), so an ingest into a
     late-enabled dataset whose sidecar was dropped heals the schema.
     Returns the number of sidecar points written.
+
+    Size bounds (audit 2026-11-20, P1-7): each matrix is truncated to
+    RAG_LATE_MAX_TOKENS (default 512) tokens, and requests are packed by
+    BYTES (RAG_LATE_UPSERT_BYTES_MAX, default 16 MiB) instead of a fixed
+    point count - *batch_size* is now only an upper bound on the texts per
+    embedder call, further divided down so the response stays in budget.
     """
     if not entries:
         return 0
@@ -2037,31 +2242,73 @@ def upsert_late_sidecar_entries(
 
     from qdrant_client.models import PointStruct
 
+    # Byte-bounded ingest (audit 2026-11-20, P1-7).  A fixed batch_size=32
+    # multiplied by an unbounded token matrix built multi-GiB request bodies
+    # and embedder responses: 2048 tokens x 4096 dim x 4 B is a 32 MiB POINT,
+    # i.e. above Qdrant's default request limit on its own.  Two bounds:
+    #   * tokens per matrix (late_max_tokens, default 512) caps ONE point;
+    #   * bytes per request (RAG_LATE_UPSERT_BYTES_MAX) caps the batch, and
+    #     the worst-case matrix size divides the batch_size to keep the
+    #     embedder RESPONSE bounded too.
+    max_tokens = late_lane.late_max_tokens()
+    budget = _late_upsert_bytes_max()
+    matrix_bytes = max(1, late_lane.storage_bytes_late(max_tokens, int(dim)))
+    embed_batch = max(1, min(max(1, batch_size), budget // matrix_bytes))
+
     written = 0
-    for start in range(0, len(entries), max(1, batch_size)):
-        chunk = entries[start : start + max(1, batch_size)]
+    truncated = 0
+    pending: list[Any] = []
+    pending_bytes = 0
+
+    def _flush() -> None:
+        nonlocal written, pending_bytes
+        if not pending:
+            return
+        client.upsert(collection_name=sidecar, points=list(pending))
+        written += len(pending)
+        pending.clear()
+        pending_bytes = 0
+
+    for start in range(0, len(entries), embed_batch):
+        chunk = entries[start : start + embed_batch]
         matrices = embedder.embed_tokens([text for _pid, text in chunk])
-        points = []
         for (pid, _text), matrix in zip(chunk, matrices):
-            for row in matrix:
+            capped = late_lane.cap_token_matrix(matrix, max_tokens)
+            if len(capped) < len(matrix):
+                truncated += 1
+            for row in capped:
                 if len(row) != dim:
                     raise late_lane.LateInteractionUnavailable(
                         f"token embedder returned {len(row)}-dim token vectors but the "
                         f"sidecar for '{main_collection}' expects dim {dim}; re-enable "
                         "late interaction with the new token_dim and re-ingest"
                     )
-            points.append(PointStruct(id=pid, payload={"doc_id": pid}, vector={late_lane.LATE_VECTOR_NAME: matrix}))
-        if points:
-            client.upsert(collection_name=sidecar, points=points)
-            written += len(points)
+            point_bytes = late_lane.storage_bytes_late(len(capped), dim)
+            if pending and pending_bytes + point_bytes > budget:
+                _flush()
+            pending.append(PointStruct(id=pid, payload={"doc_id": pid}, vector={late_lane.LATE_VECTOR_NAME: capped}))
+            pending_bytes += point_bytes
+    _flush()
+    if truncated:
+        logger.warning(
+            "Late-interaction ingest truncated %d of %d token matrix(es) to %d tokens "
+            "(RAG_LATE_MAX_TOKENS) for '%s' - the tail of those chunks is not late-searchable",
+            truncated,
+            len(entries),
+            max_tokens,
+            main_collection,
+        )
     return written
 
 
 def write_late_sidecar_for_docs(vs: Any, point_ids: "list[str]", texts: "list[str]") -> int:
     """Ingest-side hook: sidecar token matrices for freshly stored points.
 
-    The ONE call the rag_system.py upsert path needs (after the main upsert,
-    with the SAME point ids it just wrote).  No-op - returns 0 - unless the
+    The ONE call the rag_system.py upsert path needs (BEFORE the main upsert
+    since P1-8, audit 2026-11-20: writing the sidecar first means a retried
+    failure performs a clean full write instead of leaving late-blind points
+    and reporting "complete, 0 chunks"; with the SAME pre-allocated point ids
+    the main upsert will use).  No-op - returns 0 - unless the
     dataset's late-interaction state file is enabled, so the call is safe to
     leave in place unconditionally.  FAIL-CLOSED: an enabled dataset without
     a configured token embedder raises

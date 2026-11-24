@@ -493,6 +493,25 @@ def main(argv=None) -> int:
     if removed:
         print(f"  cache:   pruned {removed} stale file(s) from {cache_dir}")
 
+    # P2-38 (audit 2026-11-20): re-prune on a timer.  The startup prune alone
+    # let a long-lived proxy grow its disk cache until restart, contradicting
+    # this module's own "both caches are BOUNDED" claim.  Daemon thread, never
+    # fatal: a failed prune must not take the proxy down.
+    _max_bytes = _env_int("RAG_MEDIA_PROXY_CACHE_MAX_MB", 1024) * 1024 * 1024
+    _prune_interval = max(30, _env_int("RAG_MEDIA_PROXY_PRUNE_INTERVAL_S", 900))
+
+    def _prune_loop() -> None:
+        while True:
+            time.sleep(_prune_interval)
+            try:
+                dropped = prune_cache_dir(cache_dir, _max_bytes)
+                if dropped:
+                    print(f"  cache:   pruned {dropped} stale file(s) (periodic)")
+            except Exception as exc:  # maintenance must never kill the proxy
+                print(f"  cache:   periodic prune failed: {exc}")
+
+    threading.Thread(target=_prune_loop, name="cache-pruner", daemon=True).start()
+
     store = MediaStore(GatewayMCP(args.gateway, key), cache_dir)
     server = ThreadingHTTPServer((args.host, args.port), make_handler(store))
     base = "http://" + args.host + ":" + str(args.port)

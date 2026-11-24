@@ -56,18 +56,25 @@ ADMIN_TOKEN=$(printf 'username=admin&password=%s&grant_type=password&client_id=a
       --data-binary @- | jq -r '.access_token')
 [ -n "$ADMIN_TOKEN" ] && [ "$ADMIN_TOKEN" != "null" ] || { echo "FAILED to get an admin token"; exit 1; }
 
+# The token must never appear in curl's argv (world-readable via /proc):
+# stage the Authorization header in a 0600 file and pass it via -H @file.
+AUTH_HEADER_FILE=$(mktemp)
+trap 'rm -f "$AUTH_HEADER_FILE"' EXIT
+printf 'Authorization: Bearer %s' "$ADMIN_TOKEN" >"$AUTH_HEADER_FILE"
+chmod 600 "$AUTH_HEADER_FILE"
+
 # --- the ua client -------------------------------------------------------------
-CLIENT_ID=$(curl "${CURL_TLS[@]}" -s -X GET -H "Authorization: Bearer $ADMIN_TOKEN" \
+CLIENT_ID=$(curl "${CURL_TLS[@]}" -s -X GET -H @"${AUTH_HEADER_FILE}" \
                  "${KEYCLOAK_URL}/admin/realms/${REALM}/clients?clientId=${CLIENT}" | jq -r '.[0].id')
 [ -n "$CLIENT_ID" ] && [ "$CLIENT_ID" != "null" ] || { echo "client '${CLIENT}' not found in realm ${REALM}"; exit 1; }
 
 CLIENT_SECRET=$(curl "${CURL_TLS[@]}" -s -X GET "${KEYCLOAK_URL}/admin/realms/${REALM}/clients/${CLIENT_ID}" \
-                     -H "Content-Type: application/json" -H "Authorization: Bearer ${ADMIN_TOKEN}" | jq -r '.secret')
+                     -H "Content-Type: application/json" -H @"${AUTH_HEADER_FILE}" | jq -r '.secret')
 
 # --- register the callback URL (no duplicates) --------------------------------
 OIDC_CALLBACK_URL="https://${VIRTUAL_SERVICE_NAME}.${DOMAIN_NAME}/oauth/oidc/callback"
 CURRENT=$(curl "${CURL_TLS[@]}" -s -X GET "${KEYCLOAK_URL}/admin/realms/${REALM}/clients/${CLIENT_ID}" \
-    -H "Content-Type: application/json" -H "Authorization: Bearer ${ADMIN_TOKEN}")
+    -H "Content-Type: application/json" -H @"${AUTH_HEADER_FILE}")
 if echo "$CURRENT" | jq -e --arg u "$OIDC_CALLBACK_URL" '.redirectUris | index($u)' >/dev/null; then
   echo "redirect URI already registered: ${OIDC_CALLBACK_URL}"
 else
@@ -75,7 +82,7 @@ else
   curl "${CURL_TLS[@]}" -s -o /dev/null -w "redirect-URI registration HTTP %{http_code}\n" -X PUT \
     "${KEYCLOAK_URL}/admin/realms/${REALM}/clients/${CLIENT_ID}" \
     -H "Content-Type: application/json" \
-    -H "Authorization: Bearer ${ADMIN_TOKEN}" \
+    -H @"${AUTH_HEADER_FILE}" \
     -d "{
           \"clientId\": \"${CLIENT}\",
           \"name\": \"${CLIENT}\",

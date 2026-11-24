@@ -83,6 +83,25 @@ TOKEN_EMBEDDER_MODEL_ENV = "RAG_TOKEN_EMBEDDER_MODEL"
 TOKEN_EMBEDDER_API_KEY_ENV = "RAG_TOKEN_EMBEDDER_API_KEY"  # env-var NAME (not a credential) # secret-scan:allow
 TOKEN_EMBEDDER_TIMEOUT_ENV = "RAG_TOKEN_EMBEDDER_TIMEOUT_S"  # env-var NAME (not a credential) # secret-scan:allow
 
+# -- ingest-side size caps (audit 2026-11-20, P1-7) ---------------------------
+
+#: Env var capping TOKENS per stored document matrix.
+TOKEN_EMBEDDER_MAX_TOKENS_ENV = "RAG_LATE_MAX_TOKENS"  # env-var NAME (not a credential) # secret-scan:allow
+#: Env var capping the BYTES of one token-embedder HTTP response.
+TOKEN_EMBEDDER_RESPONSE_BYTES_ENV = (
+    "RAG_LATE_EMBED_RESPONSE_BYTES_MAX"  # env-var NAME (not a credential) # secret-scan:allow
+)
+
+#: Default tokens kept per document matrix.  512 tokens at the module-default
+#: dim 4096 is 8 MiB per sidecar point; 2048 tokens is 32 MiB - at Qdrant's
+#: default max_request_size_mb, so the request is rejected outright.
+LATE_MAX_TOKENS_DEFAULT = 512
+
+#: Default byte ceiling for one token-embedder response (64 MiB).  Bounds the
+#: read; the ingest path additionally batches by bytes so a normal batch
+#: stays far below it.
+LATE_EMBED_RESPONSE_BYTES_MAX_DEFAULT = 64 * 1024 * 1024
+
 _REMEDIATION = (
     "No token-level embedder is configured, so late interaction cannot run. "
     "Set RAG_TOKEN_EMBEDDER_URL (and RAG_TOKEN_EMBEDDER_MODEL, optionally "
@@ -101,6 +120,76 @@ class LateInteractionUnavailable(RuntimeError):
     ["_late"] = "unavailable" and return the dense+BM25 result) rather than
     to fake a late-interaction score.
     """
+
+
+def late_max_tokens() -> int:
+    """Tokens kept per document matrix (RAG_LATE_MAX_TOKENS, default 512).
+
+    A blank, unparseable or non-positive value falls back to the default -
+    a bad env var must not remove the bound that keeps one 2048-token chunk
+    from becoming a 32 MiB sidecar point (P1-7).
+    """
+    raw = (os.environ.get(TOKEN_EMBEDDER_MAX_TOKENS_ENV) or "").strip()
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return LATE_MAX_TOKENS_DEFAULT
+    return value if value > 0 else LATE_MAX_TOKENS_DEFAULT
+
+
+def embed_response_bytes_max() -> int:
+    """Byte ceiling for one token-embedder response (RAG_LATE_EMBED_RESPONSE_BYTES_MAX)."""
+    raw = (os.environ.get(TOKEN_EMBEDDER_RESPONSE_BYTES_ENV) or "").strip()
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return LATE_EMBED_RESPONSE_BYTES_MAX_DEFAULT
+    return value if value > 0 else LATE_EMBED_RESPONSE_BYTES_MAX_DEFAULT
+
+
+def cap_token_matrix(
+    matrix: list[list[float]],
+    max_tokens: int | None = None,
+) -> list[list[float]]:
+    """Truncate a token matrix to at most ``max_tokens`` rows (P1-7 ingest cap).
+
+    The sidecar stores tokens x dim floats per document, so an unbounded
+    token count is an unbounded point: 2048 tokens at dim 4096 is 32 MiB,
+    larger than Qdrant's default request limit.  Truncating to a PREFIX is
+    the cheap, deterministic bound (the first tokens of a chunk carry its
+    head terms); it never invents or reorders tokens, and a matrix already
+    within the cap is returned unchanged (same list identity).
+    """
+    limit = late_max_tokens() if max_tokens is None else int(max_tokens)
+    if limit <= 0 or len(matrix) <= limit:
+        return matrix
+    return matrix[:limit]
+
+
+def _read_bounded(response: Any, limit: int) -> bytes:
+    """Read an HTTP response body in chunks, refusing more than *limit* bytes.
+
+    Unbounded ``response.read()`` sized the process heap by whatever the
+    endpoint sent - a 32-text batch of 2048-token x 4096-dim matrices is a
+    2.5 GiB body (audit 2026-11-20, P1-7).  Chunked reading bounds that and
+    turns an oversized body into an honest LateInteractionUnavailable
+    instead of an OOM kill.
+    """
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = response.read(64 * 1024)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > limit:
+            raise LateInteractionUnavailable(
+                f"token-embedder response exceeded {limit} bytes; lower "
+                f"{TOKEN_EMBEDDER_MAX_TOKENS_ENV} / the ingest batch size, or raise "
+                f"{TOKEN_EMBEDDER_RESPONSE_BYTES_ENV}"
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 class TokenEmbedder(Protocol):
@@ -173,7 +262,12 @@ class HttpTokenEmbedder:
         )
         try:
             with urllib.request.urlopen(request, timeout=self.timeout_s) as response:
-                payload = json.loads(response.read().decode("utf-8"))
+                # Chunked, byte-capped read: the response is tokens x dim floats
+                # per text, so an unbounded read sizes the heap by whatever the
+                # endpoint sends (P1-7).
+                payload = json.loads(_read_bounded(response, embed_response_bytes_max()).decode("utf-8"))
+        except LateInteractionUnavailable:
+            raise
         except urllib.error.HTTPError as exc:
             detail = ""
             try:

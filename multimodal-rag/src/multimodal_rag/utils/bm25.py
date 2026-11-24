@@ -373,6 +373,14 @@ def forget_documents(stats_path: Path, term_maps: list[dict[str, int]]) -> None:
     flattens idf slightly.  Like :func:`record_documents`, the decrement
     works on a copy so a failed write cannot leave the cache out of sync with
     the file.
+
+    An EMPTY term map is skipped entirely.  It describes a document the
+    ingest side never counted (``_bm25_sparse_vectors`` stores no lane for
+    text with no indexable terms), so decrementing ``n_docs`` for it would
+    walk the document counter down while ``df`` stayed put -- and once
+    ``n_docs < df`` :func:`idf` goes NEGATIVE and the lexical lane
+    anti-ranks (audit 2026-11-20, P1-10).  A media-only prune must be a
+    no-op here.
     """
     if not term_maps:
         return
@@ -381,6 +389,8 @@ def forget_documents(stats_path: Path, term_maps: list[dict[str, int]]) -> None:
         stats = copy_stats(load_stats(stats_path))
         df: dict[str, int] = stats.setdefault("df", {})
         for tf in term_maps:
+            if not tf:
+                continue
             stats["n_docs"] = max(0, stats.get("n_docs", 0) - 1)
             stats["total_len"] = max(0, stats.get("total_len", 0) - sum(tf.values()))
             for term in tf:
@@ -665,10 +675,20 @@ def idf(stats: dict[str, Any], term: str) -> float:
     yields, so a query for a term the sidecar has not seen yet still ranks
     documents that contain it — relevant right after a fresh ingest whose
     df write raced, and for stats reset by a recreate.
+
+    CLAMPED at zero.  The formula is only positive while ``n_docs >= df``,
+    and a sidecar can legitimately be in the opposite state: deletes that
+    decremented ``n_docs`` without touching ``df`` (the P1-10 drift, audit
+    2026-11-20 — 1000 points pruning 300 images leaves n_docs=700 vs
+    df=900).  A negative idf would INVERT the lexical lane: query weights
+    turn negative while the stored document weights were built while they
+    were still positive, so a term match would score as a mismatch.  Zero
+    is the honest floor — "this term carries no information right now" —
+    and it leaves the dense lane to rank those hits.
     """
     n = max(0, int(stats.get("n_docs", 0)))
     df = max(0, int(stats.get("df", {}).get(term, 0)))
-    return math.log(1.0 + (n - df + 0.5) / (df + 0.5))
+    return max(0.0, math.log(1.0 + (n - df + 0.5) / (df + 0.5)))
 
 
 def _avgdl(stats: dict[str, Any]) -> float:

@@ -42,7 +42,7 @@ replicaCount: 1
 
 image:
   repository: ghcr.io/ai-solution-eng/multimodal-rag-mcp
-  tag: v6.4.0
+  tag: v6.5.2
   pullPolicy: IfNotPresent
   # Optional content pin (P3-7, 2026-11-10 audit): when set, EVERY workload
   # (API, MCP sidecar, embed-batcher, all cron jobs) renders
@@ -57,6 +57,14 @@ qdrant:
   # exceed the old 150s (30 x 5s), which killed the pod mid-catch-up
   # (2026-10-17 incident). Raise for very large collections.
   startupProbeFailureThreshold: 240
+  # P2-26 (2026-11-20 audit): pod-level runAsNonRoot for the qdrant STS is
+  # OPT-IN. The official qdrant image has no USER directive (runs as root)
+  # and live data PVCs are root-owned: enabling this on an EXISTING
+  # deployment without a one-shot ownership migration (chown the PVC
+  # contents to 1000:1000) crash-loops qdrant on restart. Fresh installs
+  # with an empty PVC can set true — the STS then renders runAsNonRoot +
+  # uid/gid/fsGroup 1000. seccompProfile (RuntimeDefault) is ALWAYS on.
+  runAsNonRoot: false
   image:
     repository: qdrant/qdrant
     tag: v1.19.2
@@ -314,11 +322,17 @@ security:
   # operator grants it. Set false for admin-only creation. A per-user override
   # on the /access page beats this default in either direction.
   datasetsCreateAllowed: true
-  # Fallback memory dataset (env RAG_MEMORY_DEFAULT) for callers with no
-  # personal ★ binding; empty = unset (MEMORY_DATASET remains the fallback).
+  # Rendered as env RAG_MEMORY_DEFAULT when set, but NOT read by the resolver
+  # today — the real fallback is MEMORY_DATASET. Kept for compatibility.
   memoryDefault: ''
   # Gate /metrics behind an API key: true = every scrape presents one of the
   # deployment's keys; false = public in-cluster exposition.
+  # P3 (2026-11-20 audit): /metrics is app-key-EXEMPT server-side and the
+  # VirtualService routes it externally under SSO — with metricsAuth: false
+  # any SSO-authenticated session can read the deployment's metrics
+  # (topology, dataset names, request rates). Set true (+ metrics
+  # .serviceMonitorBearerSecret) whenever the ServiceMonitor or external
+  # routing is on; keep false ONLY while scrapes are in-cluster-only.
   metricsAuth: false
   # OIDC JWT as a SECOND credential for the same registry identity: a verified
   # Bearer JWT maps to the user's minted key. Issuer REQUIRED; never admin.
@@ -351,6 +365,18 @@ security:
       cookieName: pcai-sso
       cookieMaxAgeSeconds: 43200
       cookieSecure: true
+    # Platform private-CA bundle (PEM ConfigMap, e.g. the platform's
+    # ezaf-root-ca): when set, the chart mounts it and points REMOTE_CA_BUNDLE
+    # at it — TLS verification for the OIDC/SSO fetches AND for every REMOTE
+    # model endpoint. P2-30 (2026-11-20 audit): WITHOUT it remote model
+    # clients run verify=False (PCAI's self-signed-ingress legacy default),
+    # leaving bearer API keys open to MITM — set this as soon as the platform
+    # CA ConfigMap name is known. The bundle is read at IMPORT time, so
+    # setting it needs a pod restart. Empty = not mounted (default render
+    # byte-identical).
+    platformCa:
+      configMapName: ''
+      configMapKey: ca-certificates.crt
   # Identity gate on the served HTML pages: true = /, /manage and /access need an
   # authenticated identity (probes, /oauth/* and media bytes stay exempt).
   ssoGate: false
@@ -358,6 +384,14 @@ security:
 metrics:
   serviceMonitor: false
   interval: 30s
+  # P3 (2026-11-20 audit): alert pack for the ServiceMonitor — there was a
+  # scrape and NO alert on it in any chart. Renders a
+  # monitoring.coreos.com/v1 PrometheusRule (API target down, scrape absent,
+  # HTTP 5xx rate, qdrant op-error rate; metric names cross-checked against
+  # src/multimodal_rag/utils/metrics.py). Meaningful only with
+  # serviceMonitor: true (the alerts key off that scrape). Off by default —
+  # enabling adds exactly ONE new object to the render.
+  prometheusRule: false
   # With metricsAuth on: a Secret whose <key> holds a valid API key, presented as
   # the scrape bearer. Empty = no token (only valid while metricsAuth is off).
   serviceMonitorBearerSecret: ''

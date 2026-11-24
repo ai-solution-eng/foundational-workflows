@@ -8,8 +8,11 @@ lifecycle:
 
 * **decay** — an importance score per record, multiplied by an exponential
   half-life, so age is a measurable quantity rather than a feeling;
-* **archive** — the only destructive action, gated on three conditions at once
-  (below the floor AND never accessed AND not a protected kind);
+* **archive** — the only destructive action, gated on access EVIDENCE: below
+  the floor AND a recorded access counter that reads zero AND not a protected
+  kind.  A record whose access state is unknown (no counter mechanism has ever
+  stamped it) is never archived — the vacuous "no counter means zero" reading
+  deleted memories that were merely uncounted (P0-1, audit 2026-11-20);
 * **contradictions** — near-duplicate pairs whose advice points in opposite
   directions.  REPORTED, never resolved: two memories disagreeing is evidence
   about the world, and a lifecycle pass that silently picks one is a
@@ -32,7 +35,9 @@ both work):
      "text": str,              # or payload["page_content"]
      "memory_ts": str,         # ISO-8601; missing => age 0 (never archive an
                                # undated record on the strength of a guess)
-     "access_count": int,      # optional; absent means never accessed
+     "access_count": int,      # optional; a PRESENT counter is the only
+                               # evidence the store tracks accesses at all —
+                               # absence means "unknown", never "zero"
      "embedding": [float]}     # optional; absent falls back to lexical cosine
 """
 
@@ -92,6 +97,14 @@ POLARITY_PAIRS: tuple[tuple[str, str], ...] = (
     ("keep", "remove"),
 )
 
+# P1-3 (audit 2026-11-20): the marker regexes are compiled ONCE at import,
+# not re-compiled per marker per text per pair -- at n records the old shape
+# compiled 16 patterns x n x (n-1)/2 times inside the pair scan.
+_POLARITY_RES: tuple[tuple[str, str, Any, Any], ...] = tuple(
+    (left, right, re.compile(rf"\b{re.escape(left)}\b"), re.compile(rf"\b{re.escape(right)}\b"))
+    for left, right in POLARITY_PAIRS
+)
+
 _TOKEN_RE = re.compile(r"[a-z0-9_]{2,}")
 _WS_RE = re.compile(r"\s+")
 
@@ -125,17 +138,27 @@ def _kind_of(record: dict[str, Any]) -> str:
     return str(meta.get("memory_kind") or meta.get("kind") or "note")
 
 
-def _count_of(record: dict[str, Any]) -> int:
+def _counter_of(record: dict[str, Any]) -> tuple[int, bool]:
+    """(access count, evidence-present) from the record's counter fields.
+
+    The SECOND element is the whole point of P0-1 (audit 2026-11-20).  A
+    counter key that is PRESENT with a readable value proves the store
+    actually tracks accesses; a MISSING (or unreadable) key means the
+    record's access state is UNKNOWN.  Treating that unknown as the vacuous
+    zero made ``access_count == 0`` true for every record in the store and
+    let the archive gate delete on age alone.  Only an explicit, readable
+    counter -- including an explicit 0 -- may ever satisfy the archive gate.
+    """
     meta = _meta_of(record)
     for key in ("access_count", "hits", "recall_count"):
         value = meta.get(key)
         if value is None:
             continue
         try:
-            return max(0, int(value))
+            return max(0, int(value)), True
         except (TypeError, ValueError):
             continue
-    return 0
+    return 0, False
 
 
 def _timestamp_of(record: dict[str, Any]) -> float | None:
@@ -206,26 +229,49 @@ def _tokens(text: str) -> list[str]:
     return _TOKEN_RE.findall(_WS_RE.sub(" ", text.lower()))
 
 
+def _lexical_features(text: str) -> tuple[dict[str, int], float]:
+    """(token-count bag, L2 norm) computed ONCE per record (P1-3).
+
+    The pair scan used to re-tokenize BOTH full bodies for every pair
+    (O(n^2) tokenizations over the whole corpus); the cached features make
+    it O(n) tokenizations plus an O(vocabulary) dot product per pair.
+    Results are byte-identical with the uncached form.
+    """
+    counts: dict[str, int] = {}
+    for token in _tokens(text):
+        counts[token] = counts.get(token, 0) + 1
+    norm = math.sqrt(sum(count * count for count in counts.values()))
+    return counts, norm
+
+
+def _lexical_cosine_counts(
+    feat_a: tuple[dict[str, int], float],
+    feat_b: tuple[dict[str, int], float],
+) -> float:
+    """Cosine over two cached token-count bags — same value, no re-tokenize."""
+    counts_a, norm_a = feat_a
+    counts_b, norm_b = feat_b
+    if not counts_a or not counts_b or not norm_a or not norm_b:
+        return 0.0
+    if len(counts_b) < len(counts_a):
+        counts_a, counts_b = counts_b, counts_a
+    dot = 0
+    for token, count in counts_a.items():
+        other = counts_b.get(token)
+        if other:
+            dot += count * other
+    if not dot:
+        return 0.0
+    return dot / (norm_a * norm_b)
+
+
 def _lexical_cosine(a: str, b: str) -> float:
     """Cosine over token counts — the offline fallback when no embedding exists.
 
     A heuristic, and named as one: the result is REPORT-ONLY, so a false
     positive costs one line in a report, never a deletion.
     """
-    counts_a: dict[str, int] = {}
-    counts_b: dict[str, int] = {}
-    for token in _tokens(a):
-        counts_a[token] = counts_a.get(token, 0) + 1
-    for token in _tokens(b):
-        counts_b[token] = counts_b.get(token, 0) + 1
-    if not counts_a or not counts_b:
-        return 0.0
-    dot = sum(count * counts_b.get(token, 0) for token, count in counts_a.items())
-    norm_a = math.sqrt(sum(count * count for count in counts_a.values()))
-    norm_b = math.sqrt(sum(count * count for count in counts_b.values()))
-    if not norm_a or not norm_b:
-        return 0.0
-    return dot / (norm_a * norm_b)
+    return _lexical_cosine_counts(_lexical_features(a), _lexical_features(b))
 
 
 def _embedding_cosine(a: Any, b: Any) -> float | None:
@@ -249,23 +295,32 @@ def _embedding_cosine(a: Any, b: Any) -> float | None:
 def _markers(text: str) -> set[str]:
     lowered = _WS_RE.sub(" ", text.lower())
     found: set[str] = set()
-    for left, right in POLARITY_PAIRS:
-        for marker in (left, right):
-            if re.search(rf"\b{re.escape(marker)}\b", lowered):
-                found.add(marker)
+    for left, right, left_re, right_re in _POLARITY_RES:
+        if left_re.search(lowered):
+            found.add(left)
+        if right_re.search(lowered):
+            found.add(right)
     return found
 
 
-def _opposing_polarity(text_a: str, text_b: str) -> tuple[str, str] | None:
-    """The opposing marker pair carried by text_a / text_b, or None."""
-    markers_a = _markers(text_a)
-    markers_b = _markers(text_b)
-    for left, right in POLARITY_PAIRS:
+def _opposing_polarity_sets(
+    markers_a: set[str], markers_b: set[str],
+) -> tuple[str, str] | None:
+    """The opposing marker pair between two PRECOMPUTED marker sets, or None.
+
+    P1-3: _markers() is computed once per record, not once per pair.
+    """
+    for left, right, _left_re, _right_re in _POLARITY_RES:
         if left in markers_a and right in markers_b and not (right in markers_a and left in markers_b):
             return (left, right)
         if right in markers_a and left in markers_b and not (left in markers_a and right in markers_b):
             return (right, left)
     return None
+
+
+def _opposing_polarity(text_a: str, text_b: str) -> tuple[str, str] | None:
+    """The opposing marker pair carried by text_a / text_b, or None."""
+    return _opposing_polarity_sets(_markers(text_a), _markers(text_b))
 
 
 def _similarity(record_a: dict[str, Any], record_b: dict[str, Any]) -> float:
@@ -275,7 +330,19 @@ def _similarity(record_a: dict[str, Any], record_b: dict[str, Any]) -> float:
     return _lexical_cosine(_text_of(record_a), _text_of(record_b))
 
 
-def _contradictions(records: list[dict[str, Any]], cfg: dict[str, Any], stats: dict[str, Any]) -> list[dict]:
+def _contradictions(
+    records: list[dict[str, Any]],
+    cfg: dict[str, Any],
+    stats: dict[str, Any],
+    *,
+    enabled: bool = True,
+) -> list[dict]:
+    if not enabled:
+        # P1-3: the pair scan is the only O(n^2) work in the pass and a
+        # dry-run report is the DEFAULT invocation -- a caller that does not
+        # want contradictions must not pay for it at all.
+        stats["contradictions_skipped"] = "not requested by the caller"
+        return []
     threshold = float(cfg["contradiction_threshold"])
     cap = int(cfg["max_contradiction_pairs"])
     max_records = int(cfg["max_records_for_pairs"])
@@ -283,15 +350,22 @@ def _contradictions(records: list[dict[str, Any]], cfg: dict[str, Any], stats: d
         stats["contradictions_skipped"] = f"more than {max_records} records"
         return []
     preview_chars = int(cfg["text_preview_chars"])
+    # Per-record features, built ONCE: (record, (counts, norm), markers).
+    features = [
+        (record, _lexical_features(record.get("text") or ""), _markers(record.get("text") or ""))
+        for record in records
+    ]
     found: list[dict] = []
-    for record_a, record_b in combinations(records, 2):
+    for (record_a, feat_a, markers_a), (record_b, feat_b, markers_b) in combinations(features, 2):
         if len(found) >= cap:
             stats["contradictions_truncated"] = True
             break
-        similarity = _similarity(record_a, record_b)
+        similarity = _embedding_cosine(record_a.get("embedding"), record_b.get("embedding"))
+        if similarity is None:
+            similarity = _lexical_cosine_counts(feat_a, feat_b)
         if similarity < threshold:
             continue
-        polarity = _opposing_polarity(_text_of(record_a), _text_of(record_b))
+        polarity = _opposing_polarity_sets(markers_a, markers_b)
         if polarity is None:
             continue
         found.append(
@@ -302,8 +376,8 @@ def _contradictions(records: list[dict[str, Any]], cfg: dict[str, Any], stats: d
                 "kind_b": record_b.get("kind"),
                 "similarity": round(similarity, 4),
                 "polarity": list(polarity),
-                "text_a": _text_of(record_a)[:preview_chars],
-                "text_b": _text_of(record_b)[:preview_chars],
+                "text_a": (record_a.get("text") or "")[:preview_chars],
+                "text_b": (record_b.get("text") or "")[:preview_chars],
                 "action": "report-only",
             }
         )
@@ -352,7 +426,13 @@ def _config(config: dict | None) -> tuple[dict[str, Any], list[str]]:
 # ---------------------------------------------------------------------------
 
 
-def plan_consolidation(records: list[dict], *, now: float, config: dict | None = None) -> dict:
+def plan_consolidation(
+    records: list[dict],
+    *,
+    now: float,
+    config: dict | None = None,
+    include_contradictions: bool = True,
+) -> dict:
     """Decide what to decay, what to archive, and which memories disagree.
 
     Returns::
@@ -360,17 +440,27 @@ def plan_consolidation(records: list[dict], *, now: float, config: dict | None =
         {"decay": [...], "archive": [...], "contradictions": [...], "stats": {...}}
 
     * **decay** — records whose decayed importance fell below the floor but
-      that must NOT be archived (a protected kind, or one that has been
-      recalled at least once).  These are the records apply_plan() writes a
-      decay score back for; the score is the audit trail that makes the next
-      pass explainable.
-    * **archive** — below the floor AND access_count == 0 AND kind not in
-      PROTECTED_KINDS.  All three at once: age alone never deletes a memory —
-      a record must also have NO access evidence at all, and protected kinds
-      are exempt entirely.
+      that must NOT be archived: a protected kind, one that has been recalled
+      at least once, or one whose access state is UNKNOWN because no access
+      counter was ever stamped on it (P0-1, audit 2026-11-20).  These are the
+      records apply_plan() writes a decay score back for; the score is the
+      audit trail that makes the next pass explainable.  A row held out of
+      the archive set purely for lack of a counter carries
+      ``archive_blocked: "no-access-counter"`` so the report says WHY.
+    * **archive** — below the floor AND a PRESENT access counter that reads
+      zero AND kind not in PROTECTED_KINDS.  All three at once: age alone
+      never deletes a memory, and neither does a counter the store never
+      wrote.  When the scanned batch carries no counter at all the store has
+      no access-counter mechanism, the pass is report-only
+      (``stats["archive_report_only"]``), and nothing is archived until the
+      recall paths start stamping an explicit counter (an explicit 0 at write
+      time is enough).  Protected kinds are exempt entirely.
     * **contradictions** — near-duplicate pairs (cosine >= threshold, from the
       stored embedding when present, else a lexical fallback) whose polarity
-      markers oppose.  Report-only: never in the archive set.
+      markers oppose.  Report-only: never in the archive set.  The O(n^2)
+      pair scan is skipped entirely when ``include_contradictions=False``
+      (P1-3: a read-only dry-run report must not pin a worker on the pair
+      scan); ``stats["contradictions_skipped"]`` records the skip.
 
     Records above the floor appear in no action list (they are counted in
     stats) — a lifecycle pass must not rewrite every payload just to say a
@@ -387,13 +477,15 @@ def plan_consolidation(records: list[dict], *, now: float, config: dict | None =
     for record in records or []:
         if not isinstance(record, dict):
             continue
+        access_count, counted = _counter_of(record)
         normalized.append(
             {
                 "memory_id": str(record.get("memory_id") or record.get("id") or ""),
                 "kind": _kind_of(record),
                 "text": _text_of(record),
                 "ts": _timestamp_of(record),
-                "access_count": _count_of(record),
+                "access_count": access_count,
+                "counted": counted,
                 "embedding": record.get("embedding"),
                 "raw": record,
             }
@@ -426,6 +518,7 @@ def plan_consolidation(records: list[dict], *, now: float, config: dict | None =
             "memory_id": entry["memory_id"],
             "kind": kind,
             "access_count": entry["access_count"],
+            "counter_present": entry["counted"],
             "age_days": round(age_days, 2),
             "dated": ts is not None,
             "importance": round(importance, 4),
@@ -436,12 +529,24 @@ def plan_consolidation(records: list[dict], *, now: float, config: dict | None =
         if protected or entry["access_count"] > 0:
             row["action"] = "score"
             decay.append(row)
+        elif not entry["counted"]:
+            # P0-1 (audit 2026-11-20): with no counter on the record the
+            # ``access_count == 0`` condition is VACUOUS -- archiving on it
+            # deleted memories that were merely uncounted (including
+            # decisions and project summaries).  An uncounted record is
+            # REPORT-ONLY: it is scored so the next pass is explainable,
+            # never archived, until the store starts stamping an explicit
+            # counter on every write.
+            row["action"] = "score"
+            row["archive_blocked"] = "no-access-counter"
+            decay.append(row)
         else:
             row["action"] = "archive"
             archive.append(row)
 
+    counted_total = sum(1 for entry in normalized if entry["counted"])
     stats: dict[str, Any] = {}
-    contradictions = _contradictions(normalized, cfg, stats)
+    contradictions = _contradictions(normalized, cfg, stats, enabled=bool(include_contradictions))
     stats.update(
         {
             "total": len(normalized),
@@ -449,6 +554,13 @@ def plan_consolidation(records: list[dict], *, now: float, config: dict | None =
             "above_floor": len(normalized) - len(decay) - len(archive),
             "archive": len(archive),
             "decay": len(decay),
+            # P0-1 evidence bookkeeping: how many records carry a real
+            # access counter, whether the store has an access-counter
+            # mechanism at all, and how many would-be archives were held
+            # back for lack of one.
+            "access_counted": counted_total,
+            "archive_report_only": counted_total == 0,
+            "archive_suppressed_no_counter": sum(1 for row in decay if "archive_blocked" in row),
             "protected": protected_count,
             "undated": undated_count,
             "contradictions": len(contradictions),
@@ -480,6 +592,9 @@ def apply_plan(dm: Any, dataset: str, plan: dict, *, dry_run: bool = True) -> di
 
     Two independent guards, both deliberate:
 
+    * a record whose plan row is marked ``counter_present: False`` is never
+      deleted (P0-1: the access-evidence gate is enforced by the executor
+      too, not only by the planner), and
     * a record whose kind is in PROTECTED_KINDS is never deleted, even if the
       plan (or a hand-edited JSON plan fed back to this function) says to —
       the protection lives in the executor, not only in the planner;
@@ -492,8 +607,20 @@ def apply_plan(dm: Any, dataset: str, plan: dict, *, dry_run: bool = True) -> di
     decay_rows = [row for row in (plan or {}).get("decay") or [] if isinstance(row, dict)]
     protected_ids = [str(row.get("memory_id")) for row in archive_rows if row.get("kind") in PROTECTED_KINDS]
     protected_set = set(protected_ids)
+    # P0-1 defence in depth: a row the PLANNER marked "no access counter" is
+    # never deleted here either, even if a hand-edited plan moved it into the
+    # archive set.  Rows without the marker (plans produced before the
+    # evidence gate existed) are unaffected -- the guard keys on the explicit
+    # ``counter_present is False`` flag only.
+    uncounted_ids = [
+        str(row.get("memory_id"))
+        for row in archive_rows
+        if row.get("memory_id") and row.get("counter_present") is False
+    ]
+    uncounted_set = set(uncounted_ids)
     archive_ids = [str(row.get("memory_id")) for row in archive_rows if row.get("memory_id")]
     archive_ids = [memory_id for memory_id in archive_ids if memory_id not in protected_set]
+    archive_ids = [memory_id for memory_id in archive_ids if memory_id not in uncounted_set]
     score_ids = [str(row.get("memory_id")) for row in decay_rows if row.get("memory_id")]
     checked_at = _iso(time.time())
 
@@ -505,6 +632,7 @@ def apply_plan(dm: Any, dataset: str, plan: dict, *, dry_run: bool = True) -> di
         "archived": 0,
         "scored": 0,
         "skipped_protected": protected_ids,
+        "skipped_no_access_counter": uncounted_ids,
         "errors": [],
     }
     if dry_run:

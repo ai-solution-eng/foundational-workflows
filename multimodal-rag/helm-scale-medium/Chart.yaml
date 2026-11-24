@@ -9,8 +9,8 @@ description: >-
   multi-replica Qdrant, Redis unlock cache) with a reduced resource
   footprint for drop-in testing on the current cluster.
 type: application
-version: 6.4.0
-appVersion: "6.4.0"
+version: 6.5.2
+appVersion: "6.5.2"
 keywords:
   - rag
   - multimodal

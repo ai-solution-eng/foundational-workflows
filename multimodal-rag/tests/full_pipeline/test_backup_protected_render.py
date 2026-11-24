@@ -101,7 +101,9 @@ def test_default_render_byte_identical_without_key(chart, tmp_path):
 
     def norm(text: str) -> list[str]:
         return [
-            re.sub(r'(RAG_API_KEY|MEDIA_TOKEN_SECRET): ".*"', r"\1: <generated>", line) for line in text.splitlines()
+            # P2-29 (2026-11-20): REDIS_PASSWORD joined the generated set in the
+            # scale charts (sticky generated redis password when no source).
+            re.sub(r'(RAG_API_KEY|MEDIA_TOKEN_SECRET|REDIS_PASSWORD): ".*"', r"\1: <generated>", line) for line in text.splitlines()
         ]
 
     assert norm(out_with) == norm(out_without)

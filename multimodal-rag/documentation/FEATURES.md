@@ -4,9 +4,9 @@
 
 This is the deep reference for the package. Every capability is described twice: **what it does**, and **why it is shaped that way** — because the second half is what lets you predict how it will behave on a corpus that is not the one it was designed on. Deployment mechanics live in [DEPLOYMENT.md](DEPLOYMENT.md); the knob-by-knob reference is [CONFIGURATION.md](CONFIGURATION.md).
 
-<div align="center"><img src="./rag_system_flow-1.png" width="700" alt="Data pipeline: dataset building (top) feeding a shared vector store, queried at query time (bottom, left to right)"></div>
+<div align="center"><img src="./images/rag_system_flow-1.png" width="700" alt="Data pipeline: dataset building (top) feeding a shared vector store, queried at query time (bottom, left to right)"></div>
 
-<div align="center"><img src="./deployment_flow-1.png" width="900" alt="Deployment architecture: clients, edge, release pods, data, and MLIS model endpoints"></div>
+<div align="center"><img src="./images/deployment_flow-1.png" width="900" alt="Deployment architecture: clients, edge, release pods, data, and MLIS model endpoints"></div>
 
 
 This system ingests documents in **17+ file formats**, processes each with a format-specific chunking strategy, embeds them into a joint multimodal vector space (text, image, video, audio) via **Qwen3-VL-Embedding-8B**, and retrieves them at query time with optional cross-encoder reranking via **Qwen3-VL-Reranker-8B**.
@@ -636,7 +636,7 @@ get the audio inline as base64 instead. Step failures return structured `{"error
 
 ## MCP Server
 
-Exposes **21 MCP tools** (`mcp_server.py`):
+Exposes **25 MCP tools** (`mcp_server.py`):
 
 | Tool | Purpose |
 |------|---------|
@@ -645,25 +645,28 @@ Exposes **21 MCP tools** (`mcp_server.py`):
 | `select_dataset()` | **D16** (opt-in, access store on): add a dataset to YOUR key's set — protected ones demand the correct password, saved server-side so no later tool call needs `password=` |
 | `deselect_dataset()` | **D16 (2026-10 revision)**: remove a dataset from YOUR world — a self-selection is deleted (saved password dropped); an operator-granted or public dataset is EXCLUDED (hidden until re-selected). Your checked set is authoritative |
 | `create_short_term_memory(session_id, ttl_seconds?, name?)` | **Short-term memory** (opt-in): mint an ephemeral session dataset — non-guessable name `stm-<base32(hmac_sha256(salt, session_id))[:16]>`, `kind=short_term`, a dataset lifetime (default `shortTermMemory.defaultTtlHours`=6h, capped at `maxTtlHours`=24h; above-cap refused), granted to the CREATING identity only. NO password (passwordless by design — that is what keeps them reapable). HIDDEN from `list_datasets` — KEEP the returned name, it is the only handle. Requires `RAG_STM_NAME_SALT` (refuses loudly rather than mint guessable names) |
-| `end_short_term_memory(dataset_name)` | **Short-term memory**: explicit teardown of one STM dataset. Owner-or-admin (D23) and REFUSES any dataset whose `kind != "short_term"` — never a general dataset-deletion backdoor. Existence is resolved BEFORE the ownership gate so a non-owner learns nothing (no existence oracle) |
+| `end_short_term_memory(dataset_name)` | **Short-term memory**: explicit teardown of one STM dataset. Owner-or-admin (D23) and REFUSES any dataset whose `kind != "short_term"` — never a general dataset-deletion backdoor. Ownership is resolved BEFORE existence (deliberate, audit 2026-11-10 P1-5) so a non-owner gets ONE nameless denial — never a not-found-vs-forbidden existence oracle |
 | `memory_status()` | **Report-only probe**: the CURRENT caller's memory-write capability (`{memory_available, dataset, writable, unlocked, detail}`) — the cheap pre-flight for automated memory writers (gateway distiller, harness shims). No arguments, no cross-identity oracle, no side effects (no unlock-cache write, no password-throttle consumption, no dataset mutation). `memory_available && writable && unlocked` predicts `add_memory` success |
 | `set_memory_dataset()` | **D16**: bind the key's ★ memory dataset server-side — `add_memory` / `search_memory` then need neither `dataset_name` nor `password` |
 | `search_dataset()` | Multimodal search (`dataset_name`, `query`, `image`/`video`/`audio`, `top_k`, `use_reranker`, `reranker_top_k`, `password`, `media_base_url`, plus the metadata-filter params `file_types`/`severities`/`source_prefix`/`date_from`/`date_to`). Instantiates a `Postprocessor` for modality conversion based on `base_llm_modalities`. |
 | `search_datasets()` | **Federated search** across datasets (`datasets` list or `"all"`) — per-dataset `top_k`, concurrent fan-out, dataset-labelled merged results, single optional rerank over the pool, dataset-qualified dedup. Password-protected datasets that are not unlocked are skipped with a note; there is deliberately **no `password` parameter** (passwords stay out of tool signatures). |
+| `set_late_interaction()` | **Feature D** (per dataset, opt-in): turn on multi-vector late interaction — MaxSim rerank over token-level vectors kept in a `<dataset>__late` sidecar collection (enabling on a dataset that already has documents reports `reingest_required`; disabling keeps the sidecar). FAILS CLOSED without a token-level embedder (`RAG_TOKEN_EMBEDDER_URL`) — token vectors are never faked from pooled vectors. D26: an `ro` grant refuses the flip |
 | `get_dataset_files()` | List or retrieve files from a dataset (text inline; binary returns metadata + an absolute, HMAC-signed `download_url` (`{MEDIA_BASE_URL}/api/datasets/{ds}/files/{name}?token=…`, the per-file `{32-hex}_` uuid prefix stripped) + `expires_in_seconds` and, for images, a ready-to-paste `markdown` field — when `MEDIA_BASE_URL` is unset it falls back to the relative REST path with a `note` saying the URL is not browser-renderable; `return_bytes=True` + `file_path` returns the raw bytes as base64 under `MCP_FILE_BYTES_MAX`) |
 | `get_dataset_info()` | Returns dataset metadata |
 | `dataset_add_documents(dataset_name, paths?, texts?, password?)` | Ingests local file paths (must sit inside `MEDIA_ALLOW_PATH_PREFIXES`), `http(s)://`/`s3://` URLs (S3 prefixes expanded per object) and/or raw `texts` into an existing dataset — the REST-ingest twin (same pipeline and download policy) |
 | `dataset_delete_documents(dataset_name, doc_ids?, filter?, limit?, password?)` | Deletes by point-ID list (from `search_dataset` / `dataset_add_documents`) or by `{"source_prefix": …}` filter (server-side `MatchPrefix` scroll, `limit`-capped) — exactly one of `doc_ids` / `filter`, the REST-delete twin |
 | `dataset_replace_document(dataset_name, doc_id, path, password?)` | Ingests the replacement FIRST (a failed ingest leaves the old document untouched — no data loss), then deletes the old point; a failed final delete returns an honest `{"status": "partial"}` with both versions present. The old point ID must exist (no silent degrade into a plain add) |
 | `inspect_media()` | Standalone media understanding of ONE file (no dataset needed): image/video → VLM description, audio → ASR transcript. Modality is sniffed from the URL/path; ambiguous refs ask for `media_type`; `query` is image/video-only, `max_seconds` audio-only |
-| `add_memory()` | Store an LLM-curated memory into a personal memory dataset. `dataset_name`/`password` optional — resolved from the `X-Memory-Dataset` / `X-Dataset-Password` request headers (or `MEMORY_DATASET` env) so the model does not pass them. Merges provenance metadata (`source`, `memory_kind`, `memory_ts`, `memory_tags`, `session_id`) into the Qdrant payload. Long memories are split into docs of at most `MEMORY_MAX_TOKENS` (default 8192) — the header/provenance block is prepended to **every** chunk (`memory_chunks`/`chunk_index`/`chunk_total`/`memory_truncated` payload fields). A re-written memory of the same kind is **superseded in place** (prior chunks for that `session_id` + kind are deleted first) — covering BOTH `session_history` (a re-flushed transcript keeps one current history) and `project-summary` (the gateway distiller's re-distilled summaries used to APPEND one copy per resume — fixed 2026-10-14, ~87 duplicate pairs found in a curation pass). Only the SAME kind supersedes; memories without a `session_id` are never touched. |
+| `add_memory()` | Store an LLM-curated memory into a personal memory dataset. `dataset_name`/`password` optional — resolved server-side: the `X-Memory-Dataset` / `X-Dataset-Password` request headers, the caller's ★ binding and the saved selection password, then the `MEMORY_DATASET` env — so the model does not pass them. Merges provenance metadata (`source`, `memory_kind`, `memory_ts`, `memory_tags`, `session_id`) into the Qdrant payload. Long memories are split into docs of at most `MEMORY_MAX_TOKENS` (default 8192) — the header/provenance block is prepended to **every** chunk (`memory_chunks`/`chunk_index`/`chunk_total`/`memory_truncated` payload fields). A re-written memory of the same kind is **superseded in place** (prior chunks for that `session_id` + kind are deleted first) — covering BOTH `session_history` (a re-flushed transcript keeps one current history) and `project-summary` (the gateway distiller's re-distilled summaries used to APPEND one copy per resume — fixed 2026-10-14, ~87 duplicate pairs found in a curation pass). Only the SAME kind supersedes; memories without a `session_id` are never touched. |
 | `search_memory()` | Recall from the personal memory dataset; same resolution + retrieval/postproc as `search_dataset` (via the shared retrieval core). |
+| `recall_playbooks()` | **Procedural memory**: recall stored playbooks for a task class, ranked by smoothed success rate (not similarity) — records with no evidence are labelled `evidence: "unproven"` and sort last, and conflicting variants for the same task signature are returned side by side with their counts, never collapsed. On demand only |
+| `record_playbook_outcome()` | **Procedural memory**: increment a playbook's success/fail counter and stamp `last_validated` (optional short `note` → `last_note`) — the write half of the evidence loop; without it a recalled playbook stays unproven and sorts last forever |
+| `consolidate_memories()` | **Memory lifecycle pass**: plan (and only on request apply) the three actions — decay scores, the archive set (below the floor AND never accessed AND not a protected kind) and contradiction pairs (report-only, always). Dry run by default: writes nothing, and there is deliberately no scheduled consolidation job |
 | `delete_memory()` | Delete memories **by explicit point ID** (ids come from `search_memory`/`list_memories` results) — no query/similarity-directed deletion, so an LLM can only remove what it has seen listed. Reports a preview of each deleted memory and unknown ids. |
 | `list_memories()` | List stored memories newest-first (`limit`, optional `kind`/`tags` filter; `session_history` hidden unless requested) — each row carries its `memory_id`, kind, timestamp, tags and a text preview. |
 | `forget_session()` | Delete the `session_history` memory for one `session_id` (only ever touches session histories, never curated memories). |
 
-**Long-term memory (opencode):** the `add_memory` / `search_memory` tools back a per-user long-term memory store. An MCP client (e.g. opencode) connects **twice** to the same URL — once as `rag-memory` (sending `X-Memory-Dataset`/`X-Dataset-Password` headers, exposing only `add_memory`/`search_memory`) and once as `rag-knowledge` (exposing the general dataset tools). Per-user isolation is the
-dataset **password**; the memory headers are read ONLY inside `add_memory`/`search_memory`, so a memory password can never silently unlock another dataset. See `MCP.md`, `MEMORY.md`, `opencode.jsonc`, and `AGENTS.md` for the full pattern.
+**Long-term memory:** the memory tools back a per-user store whose dataset is resolved from the caller's identity — the `X-Memory-Dataset` header, then the caller's ★ binding, then the `MEMORY_DATASET` env (an explicit `dataset_name` argument applies only when nothing above resolved) — so one MCP connection serves both the memory and the dataset tools with no secret in a header ([MEMORY.md](MEMORY.md) § 2.3). The main writer is the gateway's session distiller ([MEMORY.md](MEMORY.md) § 2); a harness-side plugin can write instead ([MEMORY.md](MEMORY.md) § 4). Those headers are read by EVERY memory tool (`add_memory`, `search_memory`, `recall_playbooks`, `record_playbook_outcome`, `consolidate_memories`, `delete_memory`, `list_memories`, `forget_session`) and only there — they never reach the dataset tools, so a memory password can never silently unlock another dataset. The legacy two-connection pattern (`rag-memory` for the memory tools, `rag-knowledge` for the rest, each with its own headers) still works on key-unconfigured single-user deployments — see [MCP.md](MCP.md) § 3.2, `harness_memory_features/opencode.jsonc` and [AGENTS.md](AGENTS.md).
 
 **Transport:** Default `streamable-http` (port 9090 in helm). Also supports `stdio` and `sse`. A `_MemoryHeaderMiddleware` (wired in `main()`) captures the memory-identity headers into `contextvars.ContextVar`s for the memory tools.
 
@@ -692,19 +695,23 @@ Labels are strictly bounded (route templates, op names, outcome sets) — never 
 
 ## Long-term memory, procedural memory, and the memory lifecycle
 
-The package is also the memory backend for agents (opencode, Open WebUI, the PCAI
-LLM gateway's distiller). Three mechanisms share one substrate — a dataset whose
+The package is also the memory backend for agents (the PCAI LLM gateway's distiller,
+opencode, Open WebUI, DSH). Three mechanisms share one substrate — a dataset whose
 documents are memories — and each exists because the previous one was not enough.
+How they are configured and operated is in [MEMORY.md](MEMORY.md); this section is the
+design reasoning behind their shapes.
 
 ### Long-term memory — facts, per user
 
 A memory is a document in a **per-user memory dataset**, written through
 `add_memory` and read through `search_memory`, so recall uses the same
 hybrid retrieval, reranking and postprocessing as any other search. The dataset and
-its password are resolved **server-side from the caller's identity** (argument →
-request header → the caller's ★ binding → `RAG_MEMORY_DEFAULT` →
-`MEMORY_DATASET`), which is why an agent never passes them and why one user's
-memory cannot be reached with another user's credential.
+its password are resolved **server-side from the caller's identity** (the
+`X-Memory-Dataset` request header → the caller's ★ binding → the `MEMORY_DATASET`
+env → an explicit `dataset_name` argument, honoured only when nothing above
+resolved and refused when it disagrees), which is why an agent never passes them
+and why one user's memory cannot be reached with another user's credential.
+(`RAG_MEMORY_DEFAULT` is rendered by the chart but never read by the resolver.)
 
 - **Provenance is part of the record.** Every memory carries `source`,
   `memory_kind`, `memory_ts`, `memory_tags` and `session_id` in its
@@ -766,11 +773,11 @@ The design decisions are the feature:
   failed write after the delete would destroy the prior playbook's text and counters,
   so the store snapshots first and restores on failure before re-raising.
 
-The gateway half (the distiller that *emits* the section) ships as an overlay in
-`integrations/pcai_llm_playbook/` with an idempotent patcher, because the
-gateway tree is a separate package. Until that patch is applied, emission does not
-exist in production; the store, recall, counters and consolidation are live.
-End-to-end reference: [PLAYBOOK-MEMORY.md](PLAYBOOK-MEMORY.md).
+The gateway half is upstream (gateway v4.1.3+, prompt version `dsh-2026-11-10`);
+this repo keeps `integrations/pcai_llm_playbook/` — the pure contract module
+(byte-identical to the gateway's `src/pcai_llm/core/playbook.py`), an idempotent
+patcher for older checkouts, and its tests.
+End-to-end reference: [MEMORY.md](MEMORY.md) § 3.
 
 ### Consolidation — the lifecycle pass
 
@@ -801,24 +808,24 @@ the catalog and cannot outlive the run.
 
 ## Short-Term Memory (session-scoped ephemeral datasets, opt-in)
 
-An agent session (or any short-lived writer) can rent a **private, auto-expiring working dataset** without touching the shared catalog. Opt-in: `shortTermMemory.enabled: true` in the chart (all three variants render an `stm-reaper` CronJob when enabled).
+An agent session (or any short-lived writer) can rent a **private, auto-expiring working dataset** without touching the shared catalog. Opt-in: `shortTermMemory.enabled: true`, shipped by `helm-scale-large` ONLY — it alone carries the `shortTermMemory` values, the `RAG_STM_*` env and the `stm-reaper` CronJob template; `helm/` and `helm-scale-medium/` have none, so create returns 503 there (no `RAG_STM_NAME_SALT`).
 
 **Lifecycle:**
 
 - **Create** — `POST /api/short-term-memory` or the MCP tool `create_short_term_memory(session_id, ttl_seconds?, name?)`. Mints the non-guessable name `stm-<base32(hmac_sha256(RAG_STM_NAME_SALT, session_id))[:16]>` (an explicit `name` overrides the mint), creates the dataset with `kind="short_term"` and a lifetime (`ttl_seconds`, capped at `shortTermMemory.maxTtlHours` = 24h; default `defaultTtlHours` = 6h; a configured default ABOVE the cap fails loud at config read), and grants it to the creating identity ONLY (a D16 self-selection). **No password** — STM datasets are passwordless by design, which is exactly what keeps them reapable. 409 on name collision WITHOUT echoing the minted name (the session→name map is a pure function of the salt, so echoing it would hand the handle to a non-owner). 503 when `RAG_STM_NAME_SALT` is unset — the server refuses to mint guessable names.
 - **Hidden by design** — `kind=short_term` datasets are filtered out of `list_datasets` (MCP) and the REST catalog for EVERY viewer; the minted name is the only handle.
 - **Write/read** — the normal tools work on it once named: `add_memory`, `search_dataset`, `dataset_add_documents`, …
-- **End** — `DELETE /api/short-term-memory/{name}` or `end_short_term_memory(dataset_name)`: owner-or-admin (D23), refuses any dataset that is not `kind="short_term"` (never a general deletion backdoor), existence resolved before the ownership gate (no 404-existence-oracle for non-owners).
+- **End** — `DELETE /api/short-term-memory/{name}` or `end_short_term_memory(dataset_name)`: owner-or-admin (D23), refuses any dataset that is not `kind="short_term"` (never a general deletion backdoor), ownership resolved BEFORE existence (deliberate, audit 2026-11-10 P1-5), so a non-owner gets one nameless denial instead of a 404-existence oracle.
 - **Reap** — the `stm-reaper` CronJob (`python -m multimodal_rag.stm_reaper`, schedule `shortTermMemory.reapSchedule`, default every 15 min, `concurrencyPolicy: Forbid`).
 
-**Reaper safety (Phase 1 — expired POINTS only):**
+**Reaper safety (expired POINTS only):**
 
 - Runs in-process against DatasetManager (never the REST surface), so it needs no dataset password; a dataset that somehow carries one is SKIPPED and reported, never bypassed.
 - Existing data is untouchable BY ARITHMETIC, not by a remembered filter: `stm_lifetime.effective_lifetime` treats `None` as infinity and the dataset gate skips anything without a stored `lifetime` — every pre-STM dataset has no key at all, so no sweep can ever select it.
 - Never deletes without a provable, server-stamped expiry: points are stamped at ingest by the SERVER (`created_at` / `lifetime` / `expires_at` — a client-supplied value never survives; an `expires_at` beyond the signed 64-bit Qdrant Range bound is refused at write time), the Qdrant Range filter is the candidate selector only, and `stm_lifetime.reap_decision` re-checks every point before delete — anything unprovable is KEPT (a malformed stored value reads as immortal, fail-closed).
 - Termination is triple-guarded: a repeating cursor stops the sweep, a per-dataset page cap (1000 batches × 100 points) bounds it, and a wall-clock budget defers the rest to the next tick. A failed delete never abandons the remaining batches.
 - `--dry-run` proves the selection without deleting (the recommended first run against a live deployment); `--json` emits the machine-readable ReapReport.
-- **Phase 2 (deleting datasets at end of life) is gated OFF** (`shortTermMemory.deleteDatasetsOnExpiry: false`) until the backup-proof path ships — the Phase 1 reaper never deletes a dataset.
+- **Datasets are never deleted.** `shortTermMemory.deleteDatasetsOnExpiry` was removed on 2026-10-16 and the Phase 2 it gated does not exist: the reaper expires POINTS, and only `end_short_term_memory` / `DELETE /api/short-term-memory/{name}` ever removes a dataset.
 
 **Write-time lifetime validation** (`stm_lifetime.validate_lifetime`): a create/ingest carrying a malformed lifetime (0, negative, bool, non-integer, 64-bit overflow) RAISES loudly — a caller bug must never mint data whose lifetime nobody can reason about. Read-back of stored values uses the lenient `validate_stored_lifetime` (never raises; malformed ⇒ immortal) so the ingest stamper and the reaper can never disagree about the same field.
 

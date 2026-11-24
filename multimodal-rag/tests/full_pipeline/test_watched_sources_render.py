@@ -134,7 +134,7 @@ def test_disabled_render_is_byte_identical_to_pristine(chart: str):
         out = []
         for line in text.splitlines():
             # First-install generated keys differ per render by design.
-            line = re.sub(r'(RAG_API_KEY|MEDIA_TOKEN_SECRET): ".*"', r"\1: <generated>", line)
+            line = re.sub(r'(RAG_API_KEY|MEDIA_TOKEN_SECRET|REDIS_PASSWORD): ".*"', r"\1: <generated>", line)
             out.append(line)
         return out
 

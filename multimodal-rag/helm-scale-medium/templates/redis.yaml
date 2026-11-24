@@ -28,10 +28,15 @@ spec:
         hpe-ezua/type: vendor-service
         hpe-ezua/app: {{ .Chart.Name }}
     spec:
+      # P2-26 (2026-11-20 audit): the chart already pinned uid 999 — add the
+      # pod-level runAsNonRoot + seccompProfile halves of the PSA baseline.
       securityContext:
+        runAsNonRoot: true
         runAsUser: 999
         runAsGroup: 999
         fsGroup: 999
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: redis
           image: "{{ .Values.redis.image.repository }}:{{ .Values.redis.image.tag }}{{ if .Values.redis.image.digest }}@{{ .Values.redis.image.digest }}{{ end }}"
@@ -45,16 +50,14 @@ spec:
             - sh
             - -c
             - |
-              {{- /* In user-secret mode the gate is ON unconditionally: the
-                     password (if any) arrives via the envFrom chain below —
-                     user Secret > stored chart value > values seed; empty
-                     everywhere still means --requirepass "" (auth off, the
-                     documented fallback). */ -}}
-              {{- if or .Values.redis.password .Values.modelSecrets.existingSecret }}
+              {{- /* In user-secret mode the password (if any) arrives via the
+                     envFrom chain below — user Secret > stored chart value >
+                     values seed. P2-29 (2026-11-20): --requirepass is now
+                     passed UNCONDITIONALLY (below) — an empty effective
+                     password no longer silently ships an unauthenticated
+                     Redis; auth-off requires redis.allowUnauthenticated:
+                     true or a user Secret that omits REDIS_PASSWORD. */}}
               exec redis-server --save "" --appendonly no --requirepass "$REDIS_PASSWORD"
-              {{- else }}
-              exec redis-server --save "" --appendonly no
-              {{- end }}
           {{- if .Values.modelSecrets.existingSecret }}
           # Per-key envFrom merge (later source wins): an explicit env
           # secretKeyRef here would SHADOW the user Secret's REDIS_PASSWORD
