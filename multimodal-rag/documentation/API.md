@@ -247,7 +247,7 @@ curl -H 'X-Dataset-Password: secret' \
   "$BASE/api/datasets/$DATASET/export" -o my_dataset-backup.tar.gz
 ```
 
-Streams a `.tar.gz` containing `meta.json` (password hash stripped), `documents.jsonl` (every Qdrant point as `{"id","payload"}` JSON Lines), and `files/` (all on-disk files referenced by the dataset). Restore by re-adding the documents (`POST /documents`) and files (`POST /batch-files`), or use the management page "Backup" button.
+Streams a `.tar.gz` containing `meta.json` (password hash stripped), `documents.jsonl` (every Qdrant point as `{"id","payload"}` JSON Lines), and `files/` (all on-disk files referenced by the dataset). The inverse is the management page's **Restore…** button (admin credentials only) or `POST /api/admin/datasets/import` — it takes the `.tar.gz` or an `s3://` URI from the backup bucket and re-embeds, because exports carry no vectors. Text-only export: to re-add just the documents, use `POST /documents` with the `documents/download?format=jsonl` rows, or `POST /batch-files` for the raw files.
 
 ---
 
@@ -311,6 +311,7 @@ curl -X POST "$BASE/api/datasets/$DATASET/search" \
 | `POST` | `/api/datasets/{name}/media-token` | Mint a short-lived dataset-scoped HMAC media token (`?token=`) so the password never travels in a URL |
 | `GET` | `/api/datasets/{name}/files/{path}` | Serve a stored file (header, `?password=`, or `?token=`) |
 | `GET` | `/api/datasets/{name}/export` | Download full dataset backup (`.tar.gz`: `meta.json` + `documents.jsonl` + `files/`) — password-protected datasets require `X-Dataset-Password` (the export strips the password hash) |
+| `POST` | `/api/admin/datasets/import` | Restore a dataset from an export `.tar.gz` (multipart `file`) or `{"s3_uri": ...}` (straight from the backup bucket) — re-embeds; optional `new_name` / `overwrite` / `password`; returns a `job_id`. The management page's **Restore…** button drives the same call. Size caps differ per source: `MAX_UPLOAD_BYTES` (multipart, 1 GiB default, `extraEnv` only), `MAX_REMOTE_DOWNLOAD_BYTES` (`security.maxDownloadBytes`, 1 GiB default) and `MAX_IMPORT_EXTRACT_BYTES` (8 GiB unpacked) — the export side is uncapped, so raise these before backing up a dataset bigger than they allow |
 | `GET` | `/api/datasets/{name}/documents/download?format=md\|jsonl` | Download every document as one file — readable Markdown (default) or `{"id","text","metadata"}` JSONL; no binary files, heavy base64 media stripped |
 | `POST` | `/api/admin/datasets/{name}/recreate` | Rebuild a dataset from its on-disk files with the current embedder (drops old collection, re-embeds; poll `upload-status/{job_id}`; password-protected datasets require the `X-Dataset-Password` header) |
 | `POST` | `/api/admin/datasets/{name}/contextual-preview` | Cost preview for enabling contextual retrieval — a LABELED ESTIMATE (live point count ×2 for hybrid collections, one context call's token math, configured VLM name); read-only, no side effects |

@@ -71,7 +71,7 @@ data:
   # -- Security hardening (opt-in; see .Values.security) ----------------------
   INGEST_ALLOW_HOSTS: {{ .Values.security.ingestAllowHosts | default "" | quote }}
   INGEST_BLOCK_PRIVATE_HOSTS: {{ .Values.security.blockPrivateHosts | default false | quote }}
-  MAX_REMOTE_DOWNLOAD_BYTES: {{ int (.Values.security.maxDownloadBytes | default 536870912) | quote }}
+  MAX_REMOTE_DOWNLOAD_BYTES: {{ int (.Values.security.maxDownloadBytes | default 1073741824) | quote }}
   ARCHIVE_MAX_TOTAL_BYTES: {{ int (.Values.security.archiveMaxTotalBytes | default 2147483648) | quote }}
   ARCHIVE_MAX_MEMBER_BYTES: {{ int (.Values.security.archiveMaxMemberBytes | default 1073741824) | quote }}
   ARCHIVE_MAX_ENTRIES: {{ int (.Values.security.archiveMaxEntries | default 10000) | quote }}

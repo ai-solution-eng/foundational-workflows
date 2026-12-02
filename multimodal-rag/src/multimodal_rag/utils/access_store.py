@@ -730,3 +730,170 @@ def verify_and_select(
         f"Dataset '{dataset_name}' is not available for self-selection "
         "(it is neither public nor granted to your key, and it carries no password proof)."
     )
+
+
+# ---------------------------------------------------------------------------
+# Memory consolidation - may this identity run it, and how often?
+# ---------------------------------------------------------------------------
+
+CONSOLIDATION_ALLOWED_ENV = "RAG_MEMORY_CONSOLIDATION_ALLOWED"
+CONSOLIDATION_COOLDOWN_ENV = "RAG_MEMORY_CONSOLIDATION_COOLDOWN_SECONDS"
+
+#: One run per day unless the deployment says otherwise.
+DEFAULT_CONSOLIDATION_COOLDOWN_SECONDS = 86_400
+
+
+def deployment_consolidation_allowed() -> bool:
+    """The deployment default for NON-admin consolidation (default FALSE).
+
+    Deliberately fail-CLOSED, unlike :func:`deployment_create_allowed`.
+    Creating a dataset widens nobody else's world; rewriting a memory store
+    DELETES records, so the default must be "not until an admin says so".
+    Read per call (flip without a restart).
+    """
+    raw = os.environ.get(CONSOLIDATION_ALLOWED_ENV, "").strip().lower()
+    return raw in ("1", "true", "yes", "on")
+
+
+def _allow_consolidation_override(name: str) -> bool | None:
+    """The per-user consolidation override from the D17 overlay, or None."""
+    try:
+        from multimodal_rag.utils import admin_registry
+
+        return admin_registry.allow_consolidation_override(name)
+    except Exception:
+        return None
+
+
+def identity_may_consolidate(identity: Any | None) -> bool:
+    """True when *identity* may run a memory consolidation pass.
+
+    Three levels, the same shape as :func:`identity_may_create_datasets`:
+
+      * ADMIN -> True.  Admins act as the deployment.
+      * NO IDENTITY (D15 inactive / legacy single-user) -> True.
+      * the D20 ``__anonymous__`` sentinel -> True ONLY when the registry is
+        not configured (there it IS the operator).
+      * a per-user CLIENT -> its recorded override, else the deployment
+        default (:func:`deployment_consolidation_allowed`, default False).
+
+    Note what this does NOT decide: it says nothing about the cooldown.  The
+    route checks both, so "allowed but still cooling down" stays a distinct,
+    explainable answer to the user rather than a bare 403.
+    """
+    if identity is None:
+        return True
+    if getattr(identity, "is_admin", False):
+        return True
+    name = str(getattr(identity, "name", "") or "").strip()
+    if name == _ANONYMOUS_IDENTITY:
+        from multimodal_rag.utils.clients_registry import registry_configured
+
+        return not registry_configured()
+    override = _allow_consolidation_override(name) if name else None
+    if override is not None:
+        return bool(override)
+    return deployment_consolidation_allowed()
+
+
+def consolidation_cooldown_seconds() -> int:
+    """Seconds between runs for a non-admin (0 disables the cooldown).
+
+    A garbage or negative value falls back to the DEFAULT rather than to 0:
+    this knob exists to bound a destructive, model-billed action, so a typo
+    must not silently remove the bound.
+    """
+    raw = os.environ.get(CONSOLIDATION_COOLDOWN_ENV, "").strip()
+    if not raw:
+        return DEFAULT_CONSOLIDATION_COOLDOWN_SECONDS
+    try:
+        value = int(raw)
+    except ValueError:
+        return DEFAULT_CONSOLIDATION_COOLDOWN_SECONDS
+    return value if value >= 0 else DEFAULT_CONSOLIDATION_COOLDOWN_SECONDS
+
+
+def consolidation_last_run(identity: Any | None) -> float | None:
+    """Epoch seconds of this identity's last APPLIED run, or None."""
+    if identity is None or not store_enabled():
+        return None
+    doc = _load(identity.client_id)
+    raw = doc.get("consolidation_last_run")
+    try:
+        return float(raw) if raw is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def consolidation_cooldown_remaining(identity: Any | None) -> float:
+    """Seconds still to wait before this identity may run again (0 = ready).
+
+    Admins are never rate-limited: they are the ones who would have to clear
+    the flag by hand, and the operator running three passes while tuning the
+    prompt is exactly the case a cooldown must not block.
+    """
+    if identity is not None and getattr(identity, "is_admin", False):
+        return 0.0
+    window = consolidation_cooldown_seconds()
+    if window <= 0:
+        return 0.0
+    last = consolidation_last_run(identity)
+    if last is None:
+        return 0.0
+    remaining = window - (time.time() - last)
+    return max(0.0, remaining)
+
+
+def clear_consolidation_run(identity_or_name: Any) -> bool:
+    """Clear an identity's consolidation stamp.  Returns True if one existed.
+
+    The admin escape hatch: without it, a run that produced nothing still costs
+    the user a day, and the only fix was shelling into the pod to edit the store
+    file by hand.  Accepts an Identity or a bare client NAME (the admin knows
+    the name, not the object).
+    """
+    if identity_or_name is None:
+        return False
+    if isinstance(identity_or_name, str):
+        name = identity_or_name.strip()
+        if not name:
+            return False
+        client_id = name if (name == "admin" or name.startswith("key:")) else f"key:{name}"
+    else:
+        client_id = str(getattr(identity_or_name, "client_id", "") or "")
+    if not client_id or not store_enabled():
+        return False
+    had = {"v": False}
+
+    def _apply(doc: dict) -> bool:
+        if "consolidation_last_run" in doc:
+            del doc["consolidation_last_run"]
+            had["v"] = True
+            return True
+        return False
+
+    try:
+        _mutate(client_id, _apply)
+    except (ValueError, OSError):
+        return False
+    return bool(had["v"])
+
+
+def stamp_consolidation_run(identity: Any | None) -> float | None:
+    """Record "now" as this identity's last run.  Returns the stamp, or None.
+
+    Called when a pass is STARTED (the plan), not when it is applied: the model
+    cost the cooldown exists to bound is the planning pass, and applying is an
+    admin action that a rate-limited user never reaches.  Stamping up front is
+    also what stops a burst of concurrent plans from all passing the check.
+    """
+    if identity is None or not store_enabled():
+        return None
+    now = time.time()
+
+    def _apply(doc: dict) -> bool:
+        doc["consolidation_last_run"] = now
+        return True
+
+    _mutate(identity.client_id, _apply)
+    return now

@@ -503,12 +503,17 @@ def set_client_flags(
     oidc: str | None = None,
     blocked: bool | None = None,
     can_create_datasets: bool | None = None,
+    allow_consolidation: bool | None = None,
+    clear_allow_consolidation: bool = False,
 ) -> dict:
     """Set (or clear) the D21 fields on an overlay client.
 
     Pass ``oidc=""`` to CLEAR the alias, ``blocked=False`` to UNBLOCK,
     ``can_create_datasets=None`` to CLEAR the create override (back to the
-    deployment default).
+    deployment default).  The memory consolidation override has the same
+    three-level shape but an EXPLICIT clear: pass
+    ``clear_allow_consolidation=True`` to remove it, because ``None`` already
+    means "leave the flag untouched" for every other field.
     ``None`` leaves the field untouched.  The key and dataset grants are
     untouched.  Used by the REST PATCH handler (extend-grant shape) — no new
     route; a JWT-only blocked name that was never minted gets a minted entry
@@ -553,6 +558,20 @@ def set_client_flags(
         # a hand-edited file cannot smuggle a truthy string.
         if can_create_datasets is not None:
             entry["can_create_datasets"] = {"value": bool(can_create_datasets)}
+        # Per-user MEMORY CONSOLIDATION override.  Same stored shape and the
+        # same None-means-clear convention as can_create_datasets, and for the
+        # same reason: False is a meaningful value (this user may NOT rewrite
+        # their memory store even though the deployment allows it), so the
+        # field has to distinguish "set to False" from "not recorded".
+        if clear_allow_consolidation:
+            # Removing the key is the ONLY way back to "no override recorded".
+            # A bare None cannot express it: None already means "leave this
+            # flag alone", so an admin revoking a grant needs an explicit
+            # signal (the PATCH route sends it when the field is present but
+            # null).
+            entry.pop("allow_consolidation", None)
+        elif allow_consolidation is not None:
+            entry["allow_consolidation"] = {"value": bool(allow_consolidation)}
         return True
 
     _mutate(_apply)
@@ -564,6 +583,7 @@ def set_client_flags(
         "blocked": bool(doc.get("blocked")),
         # None = no override recorded -> the deployment default governs.
         "can_create_datasets": _override_value(override),
+        "allow_consolidation": _override_value(doc.get("allow_consolidation")),
     }
 
 
@@ -606,6 +626,31 @@ def can_create_override(name: str) -> bool | None:
     if not isinstance(entry, dict):
         return None
     return _override_value(entry.get("can_create_datasets"))
+
+
+def allow_consolidation_override(name: str) -> bool | None:
+    """The per-user MEMORY CONSOLIDATION override for *name*, or None.
+
+    The same three-level shape as :func:`can_create_override`: the overlay
+    stores allow_consolidation as an object {"value": bool}, and None means
+    "no override recorded", so the caller falls back to the deployment default
+    (:func:`access_store.deployment_consolidation_allowed`, which defaults to
+    FALSE because consolidation deletes records).
+
+    Overlay-only, exactly like blocked and can_create_datasets: an
+    ENV-registry name has nowhere to record an override, so it always reads
+    None.  A non-bool in a hand-edited file is treated as ABSENT rather than
+    coerced - bool("false") is True, and a string must never be able to grant
+    a destructive rewrite.  Fail-soft on an unreadable overlay: a broken admin
+    file must not 500 the page that reads it.
+    """
+    try:
+        entry = _load().get("clients", {}).get(str(name).strip())
+    except Exception:
+        return None
+    if not isinstance(entry, dict):
+        return None
+    return _override_value(entry.get("allow_consolidation"))
 
 
 def revoke_client(name: str) -> bool:

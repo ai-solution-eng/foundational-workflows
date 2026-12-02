@@ -36,7 +36,7 @@ chart's, not the process's.
 | `MEDIA_TOKEN_SECRET` | **Required.** Secret shared by API + MCP; returned media URLs carry short-lived HMAC `?token=` (expiry `MEDIA_TOKEN_TTL`) — the legacy clear `?password=` suffix was removed. Both servers refuse to start without it. | unset → startup refused |
 | `INGEST_ALLOW_HOSTS` | Comma-separated host allowlist for `/batch-urls` http(s) ingestion (`.example.com` matches subdomains). | unset (all hosts) |
 | `INGEST_BLOCK_PRIVATE_HOSTS` | Reject http(s) URLs (ingest **and query-time media**) that resolve to private/link-local ranges (query-time still allows loopback — clients pass the server's own media URLs back). Every fetch — ingest downloads and media refs, redirect hops included — connects to the IP the policy validated (DNS-rebinding pin: check-time DNS = fetch-time DNS; a redirect into private/metadata space is refused). When an HTTP(S) proxy env is set the pin is skipped (the proxy performs egress DNS — the check-time denylist still ran). | `true` |
-| `MAX_REMOTE_DOWNLOAD_BYTES` | Cap per remote/S3 download (streamed, aborted past this). | 536870912 |
+| `MAX_REMOTE_DOWNLOAD_BYTES` | Cap per remote/S3 download (streamed, aborted past this). | 1073741824 |
 | `ARCHIVE_MAX_TOTAL_BYTES` / `ARCHIVE_MAX_MEMBER_BYTES` / `ARCHIVE_MAX_ENTRIES` | Zip/tar/rar unpacked-size caps (incl. nested archives). | 2 GiB / 1 GiB / 10000 |
 | `MEDIA_ALLOW_PATH_PREFIXES` | Allowlist of `file://` prefixes the MCP `inspect_media`/audio-query tools may read (`:`-separated). | `DATA_PATH/datasets:DATA_PATH/staging` (fail-closed when unset) |
 | `PW_MAX_FAILURES` / `PW_FAIL_WINDOW` | Password-failure throttle (returns 429 per identity). | 10 / 300 s |

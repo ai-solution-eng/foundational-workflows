@@ -54,7 +54,7 @@ replicaCount: 2
 
 image:
   repository: ghcr.io/ai-solution-eng/multimodal-rag-mcp
-  tag: v6.5.2
+  tag: v6.6.6
   pullPolicy: IfNotPresent
   # Optional content pin (P3-7, 2026-11-10 audit): when set, EVERY workload
   # (API, MCP sidecar, embed-batcher, all cron jobs) renders
@@ -353,7 +353,7 @@ security:
   mediaTokenTtl: 3600
   ingestAllowHosts: ''
   blockPrivateHosts: true
-  maxDownloadBytes: 536870912
+  maxDownloadBytes: 1073741824
   archiveMaxTotalBytes: 2147483648
   archiveMaxMemberBytes: 1073741824
   archiveMaxEntries: 10000

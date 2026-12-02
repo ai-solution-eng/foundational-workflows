@@ -902,6 +902,14 @@ def test_whoami_authenticated_shape_with_flags(rest_client, jwks_server, monkeyp
         "sso_enabled": False,
         "memory_dataset": "ds1",
         "self_mint": False,  # D25: the knob is off in this test's env
+        # Memory consolidation gates.  may_consolidate defaults FALSE
+        # (fail-closed: consolidation deletes records), so an ordinary
+        # identity sees the memory summary but not the Consolidate button
+        # until an admin grants allow_consolidation on the overlay.
+        "may_consolidate": False,
+        "is_admin": False,
+        "consolidation_cooldown_seconds": 86400,
+        "consolidation_cooldown_remaining_seconds": 0,
     }
     assert body["oidc"]["enabled"] is True
 

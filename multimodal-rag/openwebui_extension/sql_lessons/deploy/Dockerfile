@@ -5,7 +5,7 @@
 #
 # The script only needs httpx + the standard library.
 
-FROM python:3.12-slim
+FROM python:3.14.10-slim-trixie
 
 RUN pip install --no-cache-dir httpx==0.27.*  \
     && rm -rf /root/.cache/pip

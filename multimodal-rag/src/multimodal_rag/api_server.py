@@ -79,6 +79,7 @@ from multimodal_rag.rag_system import (
 from multimodal_rag.utils import access_store as _access_store
 from multimodal_rag.utils import admin_registry as _admin_registry
 from multimodal_rag.utils import clients_registry as _clients_registry
+from multimodal_rag.utils import memory_consolidator_config
 from multimodal_rag.utils.general_tools import sync_pool
 from multimodal_rag.utils.logging_utils import logging, setup_logger
 from multimodal_rag.utils.media_paths import MediaRefError
@@ -3560,13 +3561,25 @@ async def api_admin_grant_client(name: str, request: Request, body: dict[str, An
     oidc_field = body.get("oidc")
     blocked_field = body.get("blocked")
     can_create_field = body.get("can_create_datasets")
+    # Present-but-null means CLEAR the consolidation grant; absent means leave
+    # it alone.  A bare None cannot carry both meanings.
+    clear_allow_consolidation = "allow_consolidation" in body and body.get("allow_consolidation") is None
+    allow_consolidation_field = body.get("allow_consolidation")
     # D21 flag-only PATCHes (the SPA's Block and OIDC-bind buttons) carry NO
     # datasets field — grant validation applies only when datasets is
-    # actually present.  A body with none of the four fields is still a
+    # actually present.  A body with none of the fields is still a
     # 400 (nothing to do).
-    if datasets is None and oidc_field is None and blocked_field is None and can_create_field is None:
+    if (
+        datasets is None
+        and oidc_field is None
+        and blocked_field is None
+        and can_create_field is None
+        and allow_consolidation_field is None
+    ):
         raise HTTPException(
-            400, "Provide 'datasets' (a list), 'oidc' (a string), 'blocked' (a bool), or 'can_create_datasets' (a bool)"
+            400,
+            "Provide 'datasets' (a list), 'oidc' (a string), 'blocked' (a bool), "
+            "'can_create_datasets' (a bool), or 'allow_consolidation' (a bool)",
         )
     if datasets is not None and not isinstance(datasets, list):
         raise HTTPException(400, "Field 'datasets' must be a list of dataset names")
@@ -3576,12 +3589,19 @@ async def api_admin_grant_client(name: str, request: Request, body: dict[str, An
         raise HTTPException(400, "Field 'blocked' must be a boolean")
     if can_create_field is not None and not isinstance(can_create_field, bool):
         raise HTTPException(400, "Field 'can_create_datasets' must be a boolean")
+    if allow_consolidation_field is not None and not isinstance(allow_consolidation_field, bool):
+        raise HTTPException(400, "Field 'allow_consolidation' must be a boolean")
     loop = asyncio.get_running_loop()
     try:
         result = None
         if datasets is not None:
             result = await loop.run_in_executor(sync_pool, lambda: _admin_registry.grant_datasets(name, datasets))
-        if oidc_field is not None or blocked_field is not None or can_create_field is not None:
+        if (
+            oidc_field is not None
+            or blocked_field is not None
+            or can_create_field is not None
+            or allow_consolidation_field is not None
+        ):
             # set_client_flags AUTO-MINTS an empty-grant entry for unknown
             # names (the observed-JWT-user flow) — so a flag-only PATCH on an
             # observed row works without a prior mint (Block and OIDC-bind).
@@ -3592,6 +3612,10 @@ async def api_admin_grant_client(name: str, request: Request, body: dict[str, An
                     oidc=None if oidc_field is None else oidc_field,
                     blocked=None if blocked_field is None else blocked_field,
                     can_create_datasets=None if can_create_field is None else can_create_field,
+                    allow_consolidation=(
+                        None if allow_consolidation_field is None else allow_consolidation_field
+                    ),
+                    clear_allow_consolidation=clear_allow_consolidation,
                 ),
             )
         else:
@@ -7752,6 +7776,18 @@ def _whoami_flags() -> dict:
         memory = _access_store.memory_dataset_for(identity, None)
     except Exception:
         memory = None
+    # Memory consolidation gates.  The SPA shows the Consolidate button from
+    # these, and every route re-checks server-side: a hidden button is a
+    # courtesy, never the gate.
+    try:
+        may_consolidate = bool(_access_store.identity_may_consolidate(identity))
+    except Exception:
+        may_consolidate = False
+    try:
+        cooldown_seconds = _access_store.consolidation_cooldown_seconds()
+        cooldown_remaining = int(_access_store.consolidation_cooldown_remaining(identity))
+    except Exception:
+        cooldown_seconds, cooldown_remaining = 0, 0
     try:
         self_mint = bool(_admin_registry.self_mint_enabled())
     except Exception:
@@ -7767,6 +7803,10 @@ def _whoami_flags() -> dict:
         "sso_enabled": sso_on,
         "memory_dataset": memory,
         "self_mint": self_mint,
+        "may_consolidate": may_consolidate,
+        "is_admin": bool(getattr(identity, "is_admin", False)),
+        "consolidation_cooldown_seconds": cooldown_seconds,
+        "consolidation_cooldown_remaining_seconds": cooldown_remaining,
     }
 
 
@@ -8369,3 +8409,957 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+# ---------------------------------------------------------------------------
+# Memory consolidation — summary, plan, apply
+# ---------------------------------------------------------------------------
+#
+# A user may SEE only their own store: every route here resolves the dataset
+# from the caller's identity binding and never from the request body.  The
+# destructive half (apply) is admin-only and plan-bound: it executes the
+# additions/deletions a completed plan job already produced, so nothing is
+# ever deleted that a human has not seen proposed.
+
+
+class _MemoryJobTracker(_UploadJobTracker):
+    """Synthesis jobs: the upload tracker's Redis mirror, different counters.
+
+    Reusing the base class buys the shared-Redis mirror and the TTL, which is
+    the whole reason to reuse it: a poll may land on a different replica than
+    the worker that ran the pass, and a bare in-process dict would 404 it.
+    """
+
+    _REDIS_PREFIX = "memory_job:"
+
+    def create(self, dataset_name: str, total_units: int = 0, source: str = "memory", owner: str = "") -> str:
+        job_id = uuid.uuid4().hex[:12]
+        job: dict[str, Any] = {
+            "job_id": job_id,
+            "dataset": dataset_name,
+            "owner": owner,
+            "source": source,
+            "status": "running",
+            "units_total": int(total_units),
+            "units_done": 0,
+            "plan": None,
+            "additions": 0,
+            "deletions": [],
+            "protected_ids": [],
+            "errors": [],
+            "result": None,
+            "error": None,
+            "created_at": time.time(),
+            "completed_at": None,
+        }
+        with self._lock:
+            self._jobs[job_id] = job
+        self._redis_set(job)
+        return job_id
+
+    def update(self, job_id: str, **fields: Any) -> dict[str, Any] | None:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                return None
+            job.update(fields)
+            snapshot = dict(job)
+        self._redis_set(snapshot)
+        return snapshot
+
+    @staticmethod
+    def _claim_reason(job: dict[str, Any]) -> str:
+        status = str(job.get("status") or "")
+        if status == "applied":
+            return "applied"
+        if status == "applying":
+            return "applying"
+        if status != "complete":
+            return "incomplete"
+        return ""
+
+    def claim(self, job_id: str, *, force: bool = False) -> tuple[dict[str, Any] | None, str]:
+        """Take ownership of a completed plan, or explain why not.
+
+        Returns ``(job, "")`` on success, else ``(None, reason)`` with reason in
+        {"missing", "applied", "applying", "incomplete"}.
+
+        The shared Redis mirror is consulted when this worker does not hold the
+        job: a plan is created by whichever replica handled the POST and applied
+        by whichever replica handles the admin click, and in a multi-replica
+        deployment those are usually DIFFERENT.  Reading only the in-process
+        dict would 404 almost every apply.
+        """
+        with self._lock:
+            local = self._jobs.get(job_id)
+            if local is not None:
+                reason = self._claim_reason(local)
+                if reason and not (force and reason == "applied"):
+                    return None, reason
+                local["status"] = "applying"
+                snapshot = dict(local)
+            else:
+                snapshot = None
+        if snapshot is not None:
+            self._redis_set(snapshot)
+            return snapshot, ""
+        remote = self._redis_get(job_id)
+        if remote is None:
+            return None, "missing"
+        reason = self._claim_reason(remote)
+        if reason and not (force and reason == "applied"):
+            return None, reason
+        remote["status"] = "applying"
+        self._redis_set(remote)
+        return remote, ""
+
+    def set_status(self, job_id: str, status: str) -> None:
+        """Set a job status in whichever copy exists (local first, then Redis).
+
+        Used to record the outcome of a claim: "applied" on success, and back to
+        "complete" when an apply fails, so a transient error does not leave the
+        job stuck in "applying" and permanently unretryable.
+        """
+        with self._lock:
+            local = self._jobs.get(job_id)
+            if local is not None:
+                local["status"] = status
+                snapshot = dict(local)
+            else:
+                snapshot = None
+        if snapshot is not None:
+            self._redis_set(snapshot)
+            return
+        remote = self._redis_get(job_id)
+        if remote is not None:
+            remote["status"] = status
+            self._redis_set(remote)
+
+
+    def list_jobs(self, limit: int = 100) -> list[dict[str, Any]]:
+        """Every job this deployment knows about, newest first.
+
+        Merges the in-process dict with the shared Redis mirror: a plan is
+        created by one replica and may be listed or applied by another, so
+        reading only local state would hide most of them.
+        """
+        found: dict[str, dict[str, Any]] = {}
+        with self._lock:
+            for job_id, job in self._jobs.items():
+                found[job_id] = dict(job)
+        client = self._redis()
+        if client is not None:
+            try:
+                for key in client.scan_iter(match=f"{self._REDIS_PREFIX}*", count=200):
+                    raw = client.get(key)
+                    if not raw:
+                        continue
+                    try:
+                        doc = json.loads(raw)
+                    except (TypeError, ValueError):
+                        continue
+                    if not isinstance(doc, dict):
+                        continue
+                    job_id = str(doc.get("job_id") or "")
+                    if job_id and job_id not in found:
+                        found[job_id] = doc
+            except Exception:
+                logger.debug("Suppressed exception", exc_info=True)
+        # The durable copy: without this a rollout empties the queue.
+        try:
+            for row in _list_persisted_proposals(limit):
+                job_id = str(row.get("job_id") or "")
+                if job_id and job_id not in found:
+                    found[job_id] = row
+        except Exception:
+            logger.debug("Suppressed exception", exc_info=True)
+        ordered = sorted(found.values(), key=lambda job: float(job.get("created_at") or 0), reverse=True)
+        return ordered[:limit]
+
+
+_memory_jobs = _MemoryJobTracker()
+
+
+def _identity_label(identity: Any) -> str:
+    return str(getattr(identity, "name", "") or getattr(identity, "client_id", "") or "anonymous")
+
+
+def _require_memory_dataset(identity: Any) -> str:
+    """The caller's bound memory dataset, or a 400 explaining how to bind one."""
+    try:
+        name = _access_store.memory_dataset_for(identity, None)
+    except Exception:
+        name = None
+    if not name:
+        raise HTTPException(
+            400,
+            "No memory dataset is bound to your identity. Bind one on the Access page (the star) to use memory consolidation.",
+        )
+    return str(name)
+
+
+def _scan_memory_records(dm: DatasetManager, dataset: str) -> list[dict]:
+    """Every memory point as a flat record (id + payload).
+
+    Uses the streaming scroll so a large store is never materialized twice, and
+    flattens the payload the way the pure planner expects.
+    """
+    rows: list[dict] = []
+
+    def emit(item: dict[str, Any]) -> None:
+        payload = item.get("payload")
+        if not isinstance(payload, dict):
+            return
+        record = dict(payload)
+        record["memory_id"] = str(item.get("id") or "")
+        if record["memory_id"]:
+            rows.append(record)
+
+    dm.stream_all_documents(dataset, emit)
+    return rows
+
+
+def _list_persisted_proposals(limit: int = 100) -> list[dict[str, Any]]:
+    """Synthesize job rows from the proposals on the PVC.
+
+    Redis runs without persistence and is wiped on every rollout, so the
+    pending-plans queue emptied with it even though the proposals were safe on
+    the PVC. Discovery has to read the durable copy, or an admin cannot see a
+    plan a user built before the last deploy.
+    """
+    directory = _consolidation_dir()
+    try:
+        paths = sorted(directory.glob("*.json"), key=lambda item: item.stat().st_mtime, reverse=True)[:limit]
+    except OSError:
+        return []
+    rows: list[dict[str, Any]] = []
+    for path in paths:
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(doc, dict):
+            continue
+        applied_at = doc.get("applied_at")
+        rows.append(
+            {
+                "job_id": path.stem,
+                "status": "applied" if applied_at else "complete",
+                "owner": doc.get("owner"),
+                "dataset": doc.get("dataset"),
+                "model": doc.get("model"),
+                "additions": len(doc.get("additions") or []),
+                "deletions": len(doc.get("deletions") or []),
+                "created_at": doc.get("created_at"),
+                "applied_at": applied_at,
+                "persisted": True,
+                "result": {"stats": doc.get("stats") or {}},
+            }
+        )
+    return rows
+
+
+def _mark_proposal_applied(job_id: str, summary: dict[str, Any]) -> None:
+    """Stamp applied_at on the durable proposal.
+
+    Redis cannot be the record of "this was applied": it is wiped on every
+    rollout, and a PVC-only job would then be re-appliable and write its cards
+    twice. The marker lives next to the cards it describes.
+    """
+    proposal = _load_proposal(job_id)
+    if proposal is None:
+        return
+    proposal["applied_at"] = time.time()
+    proposal["applied_summary"] = summary
+    _persist_proposal(job_id, proposal)
+
+
+def _consolidation_dir() -> Path:
+    return Path(os.environ.get("DATA_PATH", "/data")) / "consolidation"
+
+
+def _persist_proposal(job_id: str, payload: dict[str, Any]) -> None:
+    """Write a finished proposal to the /data PVC.
+
+    Redis runs with --save "" --appendonly no (no persistence), so a completed
+    plan used to vanish the moment Redis or the worker restarted. An admin may
+    apply hours later, so the proposal has to outlive both.
+    """
+    try:
+        directory = _consolidation_dir()
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / f"{job_id}.json"
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(payload, indent=2, default=str), encoding="utf-8")
+        os.replace(tmp, path)
+    except Exception:
+        logger.warning("could not persist consolidation proposal %s", job_id, exc_info=True)
+
+
+def _load_proposal(job_id: str) -> dict[str, Any] | None:
+    try:
+        path = _consolidation_dir() / f"{job_id}.json"
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, ValueError, OSError):
+        return None
+    return doc if isinstance(doc, dict) else None
+
+
+def _job_summary(job: dict[str, Any]) -> dict[str, Any]:
+    """A compact job row — never the proposal, which is large and is applied by id."""
+    result = job.get("result")
+    stats = result.get("stats") if isinstance(result, dict) else None
+    return {
+        "job_id": job.get("job_id"),
+        "status": job.get("status"),
+        "owner": job.get("owner"),
+        "dataset": job.get("dataset"),
+        "model": job.get("model"),
+        "units_done": job.get("units_done"),
+        "units_total": job.get("units_total"),
+        "additions": job.get("additions"),
+        "deletions": len(job.get("deletions") or []),
+        "errors": len(job.get("errors") or []),
+        "current": job.get("current"),
+        "updated_at": job.get("updated_at"),
+        "created_at": job.get("created_at"),
+        "completed_at": job.get("completed_at"),
+        "stats": stats,
+    }
+
+
+def _memory_apply_context(records: list[dict]) -> tuple[list[str], dict[str, list[str]]]:
+    """Re-derive, from the store AS IT IS NOW, the ids that apply must not touch.
+
+    The plan job carries its own protected set, but a job can be minutes old,
+    can come back from a shared Redis that outlived the worker that wrote it,
+    or can be missing the field entirely (a job written by an older build).
+    Defaulting to "nothing is protected" would let a playbook named in a card
+    be deleted, so the apply route re-scans and rebuilds this instead of
+    trusting the job.
+
+    Returns (protected_ids, chunk_groups), where chunk_groups maps every id to
+    its whole split-memory group (itself included) so that a partial group is
+    never deleted.
+    """
+    from multimodal_rag.memory_synthesis import PROTECTED_KINDS
+
+    protected: list[str] = []
+    buckets: dict[tuple[str, str, int], list[str]] = {}
+    for record in records or []:
+        meta = record.get("metadata") if isinstance(record.get("metadata"), dict) else record
+        memory_id = str(record.get("memory_id") or "")
+        if not memory_id:
+            continue
+        kind = str(meta.get("memory_kind") or meta.get("kind") or "").strip().lower()
+        if kind in PROTECTED_KINDS:
+            protected.append(memory_id)
+        try:
+            total = int(meta.get("chunk_total") or 1)
+        except (TypeError, ValueError):
+            total = 1
+        if total > 1:
+            key = (str(meta.get("session_id") or ""), str(meta.get("memory_ts") or ""), total)
+            buckets.setdefault(key, []).append(memory_id)
+    groups: dict[str, list[str]] = {}
+    for members in buckets.values():
+        if len(members) < 2:
+            continue
+        for memory_id in members:
+            groups[memory_id] = members
+    return protected, groups
+
+
+def _memory_chat_callable() -> tuple[Any, str]:
+    """(chat(prompt) -> text, model label): stored override first, else the VLM.
+
+    The override is the "stronger model" path; the fallback is the deployment's
+    own generation model, so the feature works with nothing configured.
+
+    The label is recorded on the job. Without it "did this run use DeepSeek?"
+    was unanswerable after the fact, which is exactly the question a failed run
+    raises.
+    """
+    model = None
+    label = ""
+    try:
+        model = memory_consolidator_config.build_chat_model()
+        if model is not None:
+            cfg = memory_consolidator_config.read_config()
+            label = f"override:{cfg.get('model') or cfg.get('url') or '?'}"
+    except Exception:
+        model = None
+    if model is None:
+        from multimodal_rag.model_config import build_vlm
+
+        model = build_vlm()
+        label = f"deployment:{getattr(model, 'model_name', '') or 'vlm'}" if model is not None else ""
+    if model is None:
+        raise RuntimeError(
+            "No model is available for consolidation. Set a consolidator URL + API key on the Access page, or configure MODEL_VLM_URL."
+        )
+    call = getattr(model, "llm_async_chat_function_call", None)
+    if not callable(call):
+        raise TypeError("The configured consolidation model has no llm_async_chat_function_call method.")
+    from multimodal_rag.agentic_retrieval import _chat_text
+
+    async def _chat(prompt: str) -> str:
+        response = await call([{"role": "user", "content": prompt}])
+        text = response if isinstance(response, str) else _chat_text(response)
+        return text if isinstance(text, str) else str(text or "")
+
+    return _chat, label
+
+
+async def _run_memory_plan(
+    job_id: str,
+    dataset: str,
+    identity: Any,
+    plan_config: dict[str, Any] | None = None,
+    cluster_timeout_s: float = 180.0,
+) -> None:
+    """Background half of POST /plan — scan, rewrite, park the proposal on the job."""
+    from multimodal_rag.memory_synthesis import PROTECTED_KINDS, build_index
+    from multimodal_rag.memory_synthesis_runner import run_synthesis
+
+    try:
+        dm = await get_manager_async()
+        loop = asyncio.get_running_loop()
+        records = await loop.run_in_executor(sync_pool, _scan_memory_records, dm, dataset)
+        index = build_index(records)
+        protected_ids = [row["memory_id"] for row in index if row.get("kind") in PROTECTED_KINDS]
+        chat, model_label = _memory_chat_callable()
+        pass_id = uuid.uuid4().hex[:12]
+        now_iso = datetime.datetime.now(datetime.UTC).isoformat()
+        _memory_jobs.update(job_id, model=model_label, protected_ids=protected_ids)
+        logger.info("memory consolidation %s: model=%s clusters=%d", job_id, model_label, 0)
+
+        def _progress(event: dict[str, Any]) -> None:
+            fields: dict[str, Any] = {
+                "units_done": int(event.get("clusters_done") or 0),
+                "units_total": int(event.get("clusters_total") or 0),
+                "updated_at": time.time(),
+            }
+            if event.get("stage") == "cluster_start":
+                # Which cluster is IN FLIGHT. Without it a slow call and a dead
+                # task look identical from outside.
+                fields["current"] = {
+                    "project": event.get("project"),
+                    "part": event.get("part"),
+                    "chars": event.get("chars"),
+                    "started_at": time.time(),
+                }
+            else:
+                fields["additions"] = int(event.get("additions") or 0)
+                fields["current"] = None
+            _memory_jobs.update(job_id, **fields)
+
+        outcome = await run_synthesis(
+            records=records,
+            chat=chat,
+            pass_id=pass_id,
+            now_iso=now_iso,
+            plan_config=plan_config,
+            progress=_progress,
+            cluster_timeout_s=cluster_timeout_s,
+        )
+        # Every cluster failing is not a finished plan. Reporting it as one
+        # showed "Plan ready" over 0 additions, which reads as success -- the
+        # 404 that caused it was only visible in a Redis read.
+        if not outcome["additions"] and outcome["errors"]:
+            first = outcome["errors"][0]
+            detail = first.get("error") if isinstance(first, dict) else str(first)
+            _memory_jobs.update(job_id, errors=outcome["errors"])
+            _memory_jobs.fail(
+                job_id,
+                f"The model returned an error for all {len(outcome['errors'])} cluster(s); "
+                f"nothing was rewritten. First error: {detail}",
+            )
+            return
+        _memory_jobs.update(
+            job_id,
+            status="planned",
+            plan=outcome["plan"],
+            additions=len(outcome["additions"]),
+            deletions=outcome["deletions"],
+            protected_ids=protected_ids,
+            errors=outcome["errors"],
+        )
+        # The proposal is held on the job, not returned by the poll: the apply
+        # route reads it back by job id, which is what makes apply plan-bound.
+        with _memory_jobs._lock:
+            job = _memory_jobs._jobs.get(job_id)
+            if job is not None:
+                job["proposal"] = {
+                    "additions": outcome["additions"],
+                    "playbook_candidates": outcome["playbook_candidates"],
+                    "pass_id": pass_id,
+                }
+        proposal = {
+            "additions": outcome["additions"],
+            "playbook_candidates": outcome["playbook_candidates"],
+            "pass_id": pass_id,
+            "dataset": dataset,
+            "owner": _identity_label(identity),
+            "model": model_label,
+            "prompt_version": outcome.get("prompt_version"),
+            "deletions": outcome["deletions"],
+            "protected_ids": protected_ids,
+            "stats": outcome["plan"].get("stats"),
+            "created_at": time.time(),
+        }
+        # Redis has no persistence and the worker can be replaced, so the
+        # durable copy lives on the PVC; apply falls back to it.
+        _persist_proposal(job_id, proposal)
+        _memory_jobs.complete(
+            job_id,
+            {
+                "stats": outcome["plan"].get("stats"),
+                "clusters": outcome["plan"].get("clusters"),
+                "skipped": outcome["plan"].get("skipped"),
+                "additions": len(outcome["additions"]),
+                "deletions": len(outcome["deletions"]),
+                "playbook_candidates": len(outcome["playbook_candidates"]),
+                "errors": outcome["errors"],
+                "model": model_label,
+            },
+        )
+    except Exception as exc:
+        logger.exception("memory consolidation plan failed")
+        _memory_jobs.fail(job_id, str(exc))
+
+
+@app.get("/api/memory/summary")
+async def api_memory_summary() -> dict[str, Any]:
+    """Summarize the CALLER's own memory store.  Never another identity's."""
+    from multimodal_rag.memory_synthesis import build_index
+
+    identity = _clients_registry.current_identity()
+    try:
+        dataset = _access_store.memory_dataset_for(identity, None)
+    except Exception:
+        dataset = None
+    summary: dict[str, Any] = {
+        "enabled": bool(dataset),
+        "dataset": dataset,
+        "document_count": 0,
+        "total_chars": 0,
+        "by_project": [],
+        "by_kind": {},
+        "newest_ts": None,
+        "oldest_ts": None,
+        "may_consolidate": False,
+        "is_admin": bool(getattr(identity, "is_admin", False)),
+        "cooldown_seconds": _access_store.consolidation_cooldown_seconds(),
+        "cooldown_remaining_seconds": 0,
+        "last_run": _access_store.consolidation_last_run(identity),
+        # Admin-only: the consolidator URL/model id is deployment configuration,
+        # not user data, so an ordinary identity must not see it.  The key was
+        # never in read_config() either way.
+        "consolidator": (
+            memory_consolidator_config.read_config()
+            if bool(getattr(identity, "is_admin", False))
+            else None
+        ),
+    }
+    if not dataset:
+        return summary
+    try:
+        summary["may_consolidate"] = bool(_access_store.identity_may_consolidate(identity))
+        summary["cooldown_remaining_seconds"] = int(_access_store.consolidation_cooldown_remaining(identity))
+    except Exception:
+        logger.debug("Suppressed exception", exc_info=True)
+    try:
+        dm = await get_manager_async()
+        loop = asyncio.get_running_loop()
+        records = await loop.run_in_executor(sync_pool, _scan_memory_records, dm, dataset)
+    except Exception as exc:
+        summary["error"] = str(exc)
+        return summary
+    index = build_index(records)
+    projects: dict[str, dict[str, Any]] = {}
+    kinds: dict[str, int] = {}
+    stamps = [str(row.get("memory_ts") or "") for row in index if row.get("memory_ts")]
+    for row in index:
+        project = str(row.get("project") or "unknown")
+        bucket = projects.setdefault(project, {"project": project, "count": 0, "chars": 0})
+        bucket["count"] += 1
+        bucket["chars"] += int(row.get("chars") or 0)
+        kind = str(row.get("kind") or "unknown")
+        kinds[kind] = kinds.get(kind, 0) + 1
+    summary["document_count"] = len(index)
+    summary["total_chars"] = sum(int(row.get("chars") or 0) for row in index)
+    summary["by_project"] = sorted(projects.values(), key=lambda item: -item["count"])
+    summary["by_kind"] = kinds
+    summary["newest_ts"] = max(stamps) if stamps else None
+    summary["oldest_ts"] = min(stamps) if stamps else None
+    return summary
+
+
+@app.post("/api/memory/consolidation/plan")
+async def api_memory_consolidation_plan(body: dict[str, Any] | None = Body(default=None)) -> dict[str, Any]:
+    """Start a plan job for the caller's own store.
+
+    Gated twice, and the two gates are reported differently on purpose: "you may
+    not do this at all" is a 403 (an admin has to grant it), while "not again
+    yet" is a 429 carrying the remaining seconds, so the page can show a
+    countdown instead of a dead button.
+    """
+    identity = _clients_registry.current_identity()
+    if not _access_store.identity_may_consolidate(identity):
+        raise HTTPException(
+            403,
+            "Memory consolidation is not enabled for your identity. Ask an administrator to allow it.",
+        )
+    remaining = _access_store.consolidation_cooldown_remaining(identity)
+    if remaining > 0:
+        raise HTTPException(429, f"Memory consolidation can run again in {int(remaining)} seconds.")
+    dataset = _require_memory_dataset(identity)
+    label = _identity_label(identity)
+    # One in-flight plan per identity.  Without this a client could start N
+    # full-store model passes at once; the cooldown below would not stop the
+    # burst because it is a per-run window, not a concurrency cap.
+    with _memory_jobs._lock:
+        for existing in _memory_jobs._jobs.values():
+            if existing.get("owner") == label and str(existing.get("status")) == "running":
+                raise HTTPException(409, "A consolidation plan is already running for your identity.")
+    # Reserve the daily slot BEFORE the job starts, for two reasons: the model
+    # cost is incurred by PLANNING (apply is admin-only, so a non-admin never
+    # reaches an apply-time stamp), and a stamp taken up front is what stops a
+    # parallel burst from all passing the check above.
+    try:
+        _access_store.stamp_consolidation_run(identity)
+    except Exception:
+        logger.debug("Suppressed exception", exc_info=True)
+    body = body or {}
+    # Per-run tuning. The defaults are deliberately small (60k chars/call); a
+    # caller who knows their model can raise them, and an unknown key is
+    # reported by the planner rather than silently ignored.
+    plan_config = body.get("config") if isinstance(body.get("config"), dict) else None
+    try:
+        cluster_timeout_s = float(body.get("cluster_timeout_s") or 180.0)
+    except (TypeError, ValueError):
+        cluster_timeout_s = 180.0
+    cluster_timeout_s = max(10.0, min(cluster_timeout_s, 1800.0))
+    job_id = _memory_jobs.create(dataset, 0, source="memory", owner=label)
+    asyncio.create_task(_run_memory_plan(job_id, dataset, identity, plan_config, cluster_timeout_s))
+    return {"job_id": job_id, "dataset": dataset, "cluster_timeout_s": cluster_timeout_s}
+
+
+@app.get("/api/memory/consolidation/jobs/{job_id}")
+async def api_memory_job(job_id: str) -> dict[str, Any]:
+    """Poll one plan job — owner-scoped, and never returns the raw proposal."""
+    identity = _clients_registry.current_identity()
+    job = _memory_jobs.get(job_id)
+    if job is None:
+        raise HTTPException(404, "Unknown memory consolidation job")
+    owner = str(job.get("owner") or "")
+    if owner and owner != _identity_label(identity) and not getattr(identity, "is_admin", False):
+        raise HTTPException(404, "Unknown memory consolidation job")
+    return {
+        "job_id": job.get("job_id"),
+        "status": job.get("status"),
+        "dataset": job.get("dataset"),
+        "model": job.get("model"),
+        "units_done": job.get("units_done"),
+        "units_total": job.get("units_total"),
+        "additions": job.get("additions"),
+        "deletions": len(job.get("deletions") or []),
+        "errors": job.get("errors") or [],
+        "current": job.get("current"),
+        "updated_at": job.get("updated_at"),
+        "result": job.get("result"),
+        "error": job.get("error"),
+        "created_at": job.get("created_at"),
+        "completed_at": job.get("completed_at"),
+    }
+
+
+@app.get("/api/memory/consolidation/jobs")
+async def api_memory_consolidation_jobs() -> dict[str, Any]:
+    """The caller's own consolidation jobs, newest first.
+
+    This is what makes a plan survive a page reload: the job id used to live
+    only in a JS variable, so reloading (or switching to an admin key, which
+    reloads) lost the run entirely.
+    """
+    identity = _clients_registry.current_identity()
+    label = _identity_label(identity)
+    is_admin = bool(getattr(identity, "is_admin", False))
+    try:
+        jobs = _memory_jobs.list_jobs()
+    except Exception:
+        jobs = []
+    mine = [job for job in jobs if is_admin or str(job.get("owner") or "") == label]
+    return {"jobs": [_job_summary(job) for job in mine], "identity": label}
+
+
+@app.get("/api/admin/memory/consolidation/jobs")
+async def api_admin_memory_consolidation_jobs() -> dict[str, Any]:
+    """Every consolidation job, admin only — the pending-plan review queue.
+
+    Without this the admin had no way to discover a plan a user had built, so
+    "apply" was unusable in practice: the job id existed but nobody could find
+    it.
+    """
+    _require_admin_identity()
+    try:
+        jobs = _memory_jobs.list_jobs()
+    except Exception:
+        jobs = []
+    return {"jobs": [_job_summary(job) for job in jobs]}
+
+
+@app.post("/api/admin/memory/consolidation/reset")
+async def api_admin_memory_consolidation_reset(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    """Clear a user's daily consolidation slot, admin only.
+
+    The escape hatch for "the run produced nothing but I am locked out for a
+    day". Before this the only fix was editing the access-store file inside the
+    pod by hand.
+    """
+    _require_admin_identity()
+    name = str(body.get("identity") or "").strip()
+    if not name:
+        raise HTTPException(400, "Provide identity (the client name) whose consolidation cooldown to clear.")
+    loop = asyncio.get_running_loop()
+    cleared = await loop.run_in_executor(sync_pool, _access_store.clear_consolidation_run, name)
+    return {"identity": name, "cleared": bool(cleared)}
+
+
+@app.get("/api/memory/consolidation/jobs/{job_id}/preview")
+async def api_memory_job_preview(job_id: str, limit: int = 3, chars: int = 1200) -> dict[str, Any]:
+    """Sample the cards a plan would write.
+
+    Approving a merge is approving prose you have not read; without this the
+    admin button is a leap of faith over ~900 deletions. Samples are spread
+    across the proposal rather than the first N, so a bad cluster late in the
+    run still shows up.
+    """
+    identity = _clients_registry.current_identity()
+    job = _memory_jobs.get(job_id) or {}
+    proposal = job.get("proposal") or _load_proposal(job_id) or {}
+    owner = str(job.get("owner") or proposal.get("owner") or "")
+    if owner and owner != _identity_label(identity) and not bool(getattr(identity, "is_admin", False)):
+        raise HTTPException(404, "Unknown memory consolidation job")
+    additions = proposal.get("additions") or []
+    if not additions:
+        raise HTTPException(404, "No proposal is stored for that job")
+    count = max(1, min(int(limit), 20))
+    size = max(200, min(int(chars), 8000))
+    step = max(1, len(additions) // count)
+    samples: list[dict[str, Any]] = []
+    for index in range(0, len(additions), step):
+        if len(samples) >= count:
+            break
+        card = additions[index]
+        meta = card.get("metadata") if isinstance(card.get("metadata"), dict) else card
+        text = card.get("text") or card.get("page_content") or ""
+        samples.append(
+            {
+                "index": index,
+                "chars": len(text),
+                "covers": len(meta.get("merged_from_ids") or []),
+                "merged_from": meta.get("merged_from"),
+                "text": text[:size],
+            }
+        )
+    return {
+        "job_id": job_id,
+        "cards": len(additions),
+        "deletions": len(proposal.get("deletions") or []),
+        "model": proposal.get("model") or job.get("model"),
+        "samples": samples,
+    }
+
+
+@app.post("/api/memory/consolidation/apply")
+async def api_memory_consolidation_apply(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    """Apply a COMPLETED plan.  Admin only, and bound to a job id.
+
+    Plan-bound is the whole safety property: the additions and deletions are
+    read back from the job the admin is looking at, so the route cannot be
+    called with a hand-written merge that nobody reviewed.  The engine still
+    enforces its own invariant on top (delete only what a card covers).
+    """
+    from multimodal_rag.memory_synthesis import apply_synthesis
+
+    identity = _clients_registry.current_identity()
+    if not getattr(identity, "is_admin", False):
+        raise HTTPException(403, "Applying a memory consolidation is an administrator action.")
+    job_id = str(body.get("job_id") or "").strip()
+    if not job_id:
+        raise HTTPException(400, "Provide job_id of a completed plan.")
+    # Claim the job.  The tracker consults the shared Redis mirror when this
+    # worker does not hold the job, because a plan is created by whichever
+    # replica served the POST and applied by whichever replica serves the
+    # admin click.
+    # force re-applies a job already marked applied. It exists because an
+    # apply can complete having written NOTHING (a card shape the ingest
+    # pipeline drops), and re-running the whole plan to recover from that costs
+    # an hour of model time plus a daily slot.
+    force = bool(body.get("force")) and bool(getattr(identity, "is_admin", False))
+    job, problem = _memory_jobs.claim(job_id, force=force)
+    if job is None and problem == "missing":
+        # Not in memory and not in Redis (a rollout wipes Redis). The proposal
+        # on the PVC is the durable record, and it is still plan-bound: the
+        # cards come from the file, not from the request.
+        durable = _load_proposal(job_id)
+        if durable is not None:
+            job = {
+                "job_id": job_id,
+                "status": "applied" if durable.get("applied_at") else "complete",
+                "dataset": durable.get("dataset"),
+                "owner": durable.get("owner"),
+                "model": durable.get("model"),
+                "deletions": durable.get("deletions") or [],
+                "proposal": durable,
+            }
+            problem = ""
+    if job is None:
+        if problem == "missing":
+            raise HTTPException(404, "Unknown memory consolidation job")
+        if problem == "applied":
+            raise HTTPException(409, "That plan was already applied. Build a new plan.")
+        if problem == "applying":
+            raise HTTPException(409, "That plan is already being applied.")
+        raise HTTPException(409, "That plan has not finished yet.")
+    # From here the job is CLAIMED.  Every exit must hand it back, or a
+    # transient failure leaves it stuck in "applying" and unretryable forever.
+    try:
+        # The proposal normally rides on the job, but the job may have come from
+        # the shared Redis mirror (or outlived a restart), where it is absent.
+        # The PVC copy is the durable one.
+        persisted = _load_proposal(job_id) or {}
+        if persisted.get("applied_at") and not force:
+            raise HTTPException(
+                409,
+                "That plan was already applied. Pass force to apply it again.",
+            )
+        proposal = job.get("proposal") or persisted
+        additions = proposal.get("additions") or []
+        if not additions:
+            raise HTTPException(409, "That plan proposed no merged cards to apply.")
+        dataset = str(job.get("dataset") or persisted.get("dataset") or "")
+        dm = await get_manager_async()
+        loop = asyncio.get_running_loop()
+        # Fresh protections: the job own list is a hint, not the authority (see
+        # _memory_apply_context).  If the store cannot be re-read, refuse rather
+        # than apply with an empty protected set.
+        try:
+            records = await loop.run_in_executor(sync_pool, _scan_memory_records, dm, dataset)
+        except Exception as exc:
+            raise HTTPException(503, f"Could not re-read the memory store to verify protections: {exc}")
+        protected_ids, chunk_groups = _memory_apply_context(records)
+        result = await loop.run_in_executor(
+            sync_pool,
+            lambda: apply_synthesis(
+                dm,
+                dataset,
+                additions=additions,
+                deletions=list(job.get("deletions") or persisted.get("deletions") or []),
+                dry_run=False,
+                protected_ids=protected_ids,
+                chunk_groups=chunk_groups,
+            ),
+        )
+        # NOTE: the daily slot is reserved when the PLAN starts, not here.  Apply
+        # is admin-only and admins are exempt from the cooldown, so stamping here
+        # would write the admin record and throttle nobody (a user never reaches
+        # this route).  The model cost the cooldown exists to bound is the plan.
+        # Durable applied marker: Redis cannot be the record, or a PVC-only job
+        # would be re-appliable after the next rollout and write its cards twice.
+        _mark_proposal_applied(
+            job_id,
+            {
+                "added": len(result.get("added_ids") or []),
+                "deleted": result.get("deleted") or 0,
+                "at": time.time(),
+            },
+        )
+        _memory_jobs.set_status(job_id, "applied")
+        return result
+    except BaseException:
+        _memory_jobs.set_status(job_id, "complete")
+        raise
+
+
+@app.post("/api/admin/memory/consolidator/test")
+async def api_admin_memory_consolidator_test(body: dict[str, Any] | None = Body(default=None)) -> dict[str, Any]:
+    """Probe the consolidator endpoint BEFORE saving it (admin only).
+
+    The last two runs were lost to configuration that only fails at request
+    time: a URL that already ended in /v1, and a model id the endpoint does not
+    serve.  Both are invisible in a save form and show up as N identical errors
+    in a plan.  This runs the SAME discovery the client will run, so the answer
+    arrives in the form instead of after a wasted run.
+
+    It tests the values currently in the form (falling back to the stored ones),
+    so you can check a URL and model id before committing them.  A blank
+    api_key means "use the saved key", matching the save route.
+    """
+    _require_admin_identity()
+    body = body or {}
+    stored = memory_consolidator_config.read_config()
+    url = memory_consolidator_config.normalize_base_url(body.get("url") or stored.get("url") or "")
+    model = str(body.get("model") or stored.get("model") or "").strip()
+    api_key = str(body.get("api_key") or "").strip() or (memory_consolidator_config.api_key() or "")
+    if not url:
+        return {
+            "ok": False,
+            "url": None,
+            "model": model,
+            "served_models": [],
+            "model_present": False,
+            "error": "no url configured",
+        }
+    base = url + "/v1"
+    from multimodal_rag.utils.pcai_model_classes import discover_model_ids
+
+    loop = asyncio.get_running_loop()
+    ids, error = await loop.run_in_executor(
+        sync_pool, lambda: discover_model_ids(base, api_key, remote=True, timeout=15.0)
+    )
+    served = [str(item) for item in (ids or [])]
+    model_present = bool(model) and model in served
+    ok = bool(served) and (model_present or not model)
+    if not error and not ok and served:
+        error = "the configured model id is not served by this endpoint"
+    return {
+        "ok": ok,
+        "url": url,
+        "base": base,
+        "model": model,
+        "model_present": model_present,
+        "served_models": served,
+        "error": error or "",
+    }
+
+
+@app.get("/api/admin/memory/consolidator")
+async def api_admin_memory_consolidator_get() -> dict[str, Any]:
+    """Read the consolidator model override.  The API key is NEVER returned."""
+    _require_admin_identity()
+    return memory_consolidator_config.read_config()
+
+
+@app.put("/api/admin/memory/consolidator")
+async def api_admin_memory_consolidator_put(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    """Set the consolidator URL / API key / model id (admin).
+
+    api_key absent (None) KEEPS the stored key, so re-saving a URL change does
+    not wipe a key the operator can never read back.  Send "" to clear it, or
+    {"clear": true} to drop the override and fall back to the deployment model.
+    """
+    _require_admin_identity()
+    if body.get("clear"):
+        return memory_consolidator_config.clear_config()
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(
+        sync_pool,
+        lambda: memory_consolidator_config.write_config(
+            url=body.get("url"),
+            api_key=body.get("api_key"),
+            model=body.get("model"),
+        ),
+    )

@@ -132,6 +132,35 @@
   .btn-outline:hover { border-color: var(--accent); color: var(--accent); }
   .btn-sm { padding: 5px 12px; font-size: .8rem; }
   .btn:disabled { opacity: .5; cursor: not-allowed; }
+  /* Selected-dataset action grid (2026-11-30): two blocky rows of fixed-width
+     buttons instead of one ragged text run. Order is deliberate — the
+     artifact row (Configuration / Backup / Restore / Download Docs) sits above
+     the dataset row (Documents / Recreate / Delete), keeping Backup and its
+     inverse, Restore, adjacent. Auto-placement means a hidden button (Delete
+     for non-owners, Restore for non-admins) closes up instead of leaving a
+     hole; minmax(0, 152px) lets the row shrink on narrow viewports rather
+     than overflow the card. */
+  /* NOTE: the class is dataset-toolbar, not dataset-actions — the latter is
+     already the row-level action cluster further down this sheet
+     (.dataset-actions { display: flex }) and would win on source order. */
+  .dataset-toolbar {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 152px));
+    gap: 8px;
+    width: 100%;
+    max-width: 632px;   /* 4 x 152 + 3 x 8 — left-aligned block, not stretched */
+  }
+  .dataset-toolbar .btn {
+    display: block;      /* block, not the .btn inline-flex: text-overflow only
+                            ellipsizes in a block/flex-item, not in a flex container */
+    text-align: center;
+    width: 100%;
+    padding: 7px 10px;
+    line-height: 1.2;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
   .file-pill {
     display: inline-flex; align-items: center; gap: 4px;
     padding: 5px 12px; border-radius: 20px; border: 1px solid var(--border);
@@ -201,6 +230,11 @@
 
   .empty-state { text-align: center; padding: 40px 20px; color: var(--text-muted); }
 
+  /* Generic data table (the memory tab's project/plan tables). */
+  .table { width: 100%; font-size: .82rem; border-collapse: collapse; }
+  .table th, .table td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); }
+  .table th { color: var(--text-muted); font-weight: 500; }
+  .table tbody tr:last-child td { border-bottom: none; }
   .payload-table { width: 100%; font-size: .8rem; border-collapse: collapse; }
   .payload-table td { padding: 6px 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
   .payload-table td:first-child { color: var(--text-muted); white-space: nowrap; width: 100px; }
@@ -433,6 +467,7 @@
       <div class="tab" data-apptab="admin" id="tab-admin" onclick="switchAppTab('admin')" style="display:none">Admin</div>
       <div class="tab" data-apptab="stats" id="tab-stats" onclick="switchAppTab('stats')" style="display:none">Stats</div>
       <div class="tab" data-apptab="inspector" onclick="switchAppTab('inspector')">Inspector</div>
+      <div class="tab" data-apptab="memory" id="tab-memory" onclick="switchAppTab('memory')">Memory</div>
     </div>
     <span id="identity-chip" style="display:none;align-items:center;gap:8px;font-size:.78rem;color:var(--text-muted)"></span>
     <a href="#" id="use-key-link" onclick="openKeyModal(event)" style="display:none;color:var(--text-muted);font-size:.78rem;text-decoration:none">Use an API key</a>
@@ -610,6 +645,83 @@
         </div>
         <div id="inspector-detail"><div class="empty-state">Select a tool on the left to inspect it.</div></div>
       </div>
+    </div>
+  </div>
+</div>
+
+<!-- Memory tab — the caller's OWN memory store only. Every route behind it
+     resolves the dataset from the identity binding, never from the request
+     body, so this page can never show another user's memories. Consolidation
+     is gated twice: may_consolidate (an admin grant) and a cooldown; applying
+     a plan is admin-only. -->
+<div id="view-memory" class="app-view" style="display:none">
+  <div class="card">
+    <div class="card-header">
+      <h2 style="margin-bottom:0">My memory</h2>
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+        <span id="memory-dataset-chip" class="src-tag"></span>
+        <button class="btn btn-outline btn-sm" onclick="ensureMemoryLoaded(true)">Refresh</button>
+      </div>
+    </div>
+    <div class="muted" style="margin-bottom:12px;font-size:.8rem">
+      What this deployment remembers for you, across your sessions. Only you and an
+      administrator can see this store.
+    </div>
+    <div id="memory-summary"><div class="empty-state"><span class="spinner"></span></div></div>
+  </div>
+  <div class="card" id="memory-consolidate-card" style="display:none">
+    <div class="card-header">
+      <h2 style="margin-bottom:0">Consolidate</h2>
+    </div>
+    <div class="muted" style="margin-bottom:12px;font-size:.8rem">
+      Rewrites many session summaries into a few curated cards. Planning is free of
+      any write: nothing is added or deleted until an administrator applies a plan.
+    </div>
+    <div id="memory-consolidate-body">
+      <button class="btn btn-primary btn-sm" id="memory-plan-btn" onclick="startMemoryPlan()">Build a plan</button>
+      <span id="memory-plan-status" class="muted" style="margin-left:10px;font-size:.8rem"></span>
+      <div id="memory-plan-result" style="margin-top:12px"></div>
+    </div>
+  </div>
+  <div class="card" id="memory-admin-card" style="display:none">
+    <div class="card-header">
+      <h2 style="margin-bottom:0">Consolidation model (admin)</h2>
+    </div>
+    <div class="muted" style="margin-bottom:12px;font-size:.8rem">
+      Paste an OpenAI-compatible URL and API key to use a stronger text model than the
+      deployment VLM. Give the <strong>root</strong> URL only — <code>/v1</code> is appended
+      automatically, and a trailing <code>/v1</code> is stripped for you.
+      Leave blank to use the deployment model.
+    </div>
+    <div class="form-group">
+      <input type="text" id="memory-model-url" placeholder="http://my-model.my-namespace.svc.cluster.local" style="width:100%">
+    </div>
+    <div class="form-group">
+      <input type="text" id="memory-model-name" placeholder="model id (optional — discovered when blank)" style="width:100%">
+    </div>
+    <div class="form-group">
+      <input type="password" id="memory-model-key" placeholder="API key (leave blank to keep the saved one)" autocomplete="off" style="width:100%">
+    </div>
+    <div style="display:flex;gap:8px;align-items:center">
+      <button class="btn btn-primary btn-sm" onclick="saveConsolidatorModel()">Save</button>
+      <button class="btn btn-outline btn-sm" onclick="testConsolidatorModel()">Test</button>
+      <button class="btn btn-outline btn-sm" onclick="clearConsolidatorModel()">Use deployment model</button>
+      <span id="memory-model-status" class="muted" style="font-size:.8rem"></span>
+    </div>
+    <hr style="border:none;border-top:1px solid var(--border);margin:16px 0">
+    <h3 style="margin:0 0 8px">Pending plans</h3>
+    <div class="muted" style="font-size:.8rem;margin-bottom:8px">
+      Plans users have built. Applying one writes the merged cards and deletes the
+      source memories they cover.
+    </div>
+    <div id="memory-admin-jobs"><div class="empty-state"><span class="spinner"></span></div></div>
+    <div id="memory-admin-preview" style="margin-top:12px"></div>
+    <hr style="border:none;border-top:1px solid var(--border);margin:16px 0">
+    <h3 style="margin:0 0 8px">Reset a daily slot</h3>
+    <div style="display:flex;gap:8px;align-items:center">
+      <input type="text" id="memory-reset-identity" placeholder="client name" style="width:220px">
+      <button class="btn btn-outline btn-sm" onclick="resetMemoryCooldown()">Reset cooldown</button>
+      <span id="memory-reset-status" class="muted" style="font-size:.8rem"></span>
     </div>
   </div>
 </div>
@@ -898,13 +1010,19 @@
   <div class="card" id="selected-info" style="display:none">
     <div class="card-header" style="flex-direction:column;align-items:flex-start;gap:10px">
       <h2 id="selected-name" style="margin:0"></h2>
-      <div style="display:flex;gap:8px;flex-wrap:wrap">
-        <button class="btn btn-outline btn-sm" onclick="toggleDocList()">Documents</button>
+      <!-- Two fixed-width rows (2026-11-30): the artifact row first
+           (Configuration / Backup / Restore / Download Docs), then the dataset
+           row (Documents / Recreate / Delete). Backup and Restore are adjacent
+           on purpose — they are the same artifact in both directions. Every
+           button keeps a hover description. -->
+      <div class="dataset-toolbar">
         <button class="btn btn-outline btn-sm" onclick="toggleDatasetSettings()" title="Show or hide the dataset configuration panel (ingest flags, RRF defaults, visibility)">Configuration</button>
-        <button class="btn btn-outline btn-sm" onclick="recreateDataset()" title="Drops the indexed vectors and re-embeds the original files from disk with the currently configured embedder">Recreate</button>
-        <button class="btn btn-outline btn-sm" onclick="downloadBackup()" title="Download the full dataset backup (.tar.gz: metadata + documents + files)">Backup</button>
+        <button class="btn btn-outline btn-sm" onclick="downloadBackup()" title="Download the full dataset backup (.tar.gz: metadata + documents + files) — restorable via Restore…">Backup</button>
+        <button id="selected-restore-btn" class="btn btn-outline btn-sm" onclick="toggleRestorePanel()" title="Restore a dataset from a backup .tar.gz or an s3:// export. Re-embeds everything; needs an admin credential">Restore…</button>
         <button class="btn btn-outline btn-sm" onclick="downloadDocuments('md')" title="Download every document in this dataset as one readable Markdown file (no binary files; scripts can also use ?format=jsonl)">Download Docs</button>
-        <button id="selected-delete-btn" class="btn btn-danger btn-sm" onclick="deleteDataset()">Delete</button>
+        <button class="btn btn-outline btn-sm" onclick="toggleDocList()" title="List the documents in this dataset (paginated; each row can be deleted by id)">Documents</button>
+        <button class="btn btn-outline btn-sm" onclick="recreateDataset()" title="Drops the indexed vectors and re-embeds the original files from disk with the currently configured embedder">Recreate</button>
+        <button id="selected-delete-btn" class="btn btn-danger btn-sm" onclick="deleteDataset()" title="Delete this dataset (owner or admin). A password-protected dataset asks for its password first">Delete</button>
       </div>
     </div>
     <div id="selected-meta" style="font-size:.85rem;color:var(--text-muted)"></div>
@@ -912,6 +1030,53 @@
       <input type="text" id="desc-edit" placeholder="Description"
         style="flex:1;padding:6px 10px;border:1px solid var(--border);border-radius:4px;background:var(--surface-2);color:var(--text);font-size:.85rem">
       <button class="btn btn-primary btn-sm" onclick="saveDescription()">Save</button>
+    </div>
+    <!-- Restore panel (2026-11-30): the UI counterpart of the Backup button.
+         POST /api/admin/datasets/import takes either a multipart upload of an
+         export .tar.gz or {"s3_uri": ...} — the exact shape the backup CronJob
+         writes to the bucket. The panel stays hidden until Restore… is
+         clicked; the button itself is always rendered (the route is
+         /api/admin/*, but state.isAdmin is unreliable for opaque admin keys —
+         the server's 403 is the gate, surfaced as a toast).
+         Two sources on purpose. Both transfer caps are 1 GiB by default —
+         MAX_UPLOAD_BYTES (extraEnv only) for the browser upload,
+         MAX_REMOTE_DOWNLOAD_BYTES (security.maxDownloadBytes) for the
+         server-side fetch — so the URI field's value is skipping the
+         upload from the operator's machine, not a bigger allowance. -->
+    <div id="restore-panel" style="display:none;margin-top:12px;border:1px solid var(--border);border-radius:6px;padding:12px 14px;background:var(--surface-2)">
+      <div style="font-size:.78rem;font-weight:600;color:var(--text-muted);margin-bottom:2px;letter-spacing:.03em">RESTORE FROM BACKUP</div>
+      <div style="font-size:.72rem;color:var(--text-muted);margin-bottom:10px">
+        Exports carry no vectors, so a restore <b>re-embeds everything</b>. Pick a <code>.tar.gz</code> (browser upload,
+        capped by <code>MAX_UPLOAD_BYTES</code>, 1 GiB default) or paste the <code>s3://</code> object the backup CronJob
+        wrote (server-side fetch, capped by <code>MAX_REMOTE_DOWNLOAD_BYTES</code> = <code>security.maxDownloadBytes</code>,
+        also 1 GiB by default — the URI field saves uploading from your machine, it does not raise the ceiling).
+        Both caps are raisable, and either way the archive must unpack under <code>MAX_IMPORT_EXTRACT_BYTES</code>
+        (default 8 GiB).
+        The archive's own <code>meta.json</code> name is used unless "Restore as" is set.
+      </div>
+      <div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:8px;margin-bottom:8px">
+        <label style="display:flex;flex-direction:column;gap:4px;font-size:.72rem;color:var(--text-muted)">Backup file
+          <input type="file" id="restore-file" accept=".gz,.tgz,application/gzip" title="A .tar.gz produced by this dataset's Backup button, or by the backup CronJob — uploaded through the browser, capped by MAX_UPLOAD_BYTES (default 1 GiB)" style="padding:5px 6px;font-size:.78rem">
+        </label>
+        <label style="display:flex;flex-direction:column;gap:4px;font-size:.72rem;color:var(--text-muted)">…or s3:// URI
+          <input type="text" id="restore-s3" placeholder="s3://bucket/dataset/20261130-030000.tar.gz" title="Fetch the export straight from the backup bucket, server-side — no upload from your machine; capped by MAX_REMOTE_DOWNLOAD_BYTES (security.maxDownloadBytes, 1 GiB default)" style="padding:6px 10px;font-size:.78rem">
+        </label>
+        <label style="display:flex;flex-direction:column;gap:4px;font-size:.72rem;color:var(--text-muted)">Restore as (optional)
+          <input type="text" id="restore-name" placeholder="name from the archive" title="Target dataset name. Blank = the name stored in the archive's meta.json. It must not collide unless Overwrite is ticked" style="padding:6px 10px;font-size:.78rem">
+        </label>
+        <label style="display:flex;flex-direction:column;gap:4px;font-size:.72rem;color:var(--text-muted)">Password (optional)
+          <input type="password" id="restore-password" placeholder="protects the restored dataset" title="Sets a password on the RESTORED dataset (the export strips the old hash). Also required when Overwrite targets an existing password-protected dataset" style="padding:6px 10px;font-size:.78rem">
+        </label>
+      </div>
+      <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+        <label style="display:inline-flex;align-items:center;gap:6px;font-size:.78rem;cursor:pointer;margin:0" title="Deletes the target dataset (vectors + files) BEFORE the archive is unpacked — staged, but not undoable">
+          <input type="checkbox" id="restore-overwrite"> Overwrite existing
+        </label>
+        <div style="display:flex;gap:8px;margin-left:auto">
+          <button id="restore-submit-btn" class="btn btn-primary btn-sm" onclick="restoreDataset()" title="Start the restore — it re-embeds in the background and reports through the job status">Restore</button>
+          <button class="btn btn-outline btn-sm" onclick="closeRestorePanel()" title="Close without restoring">Cancel</button>
+        </div>
+      </div>
     </div>
     <!-- Documents list (showDocs) — restored 2026-10-15: the div was dropped in the
          distiller-integration snapshot while showDocs() kept referencing it, so
@@ -1377,6 +1542,16 @@ async function selectDataset(name) {
   if (_pubRow) _pubRow.style.display = _ownable ? 'flex' : 'none';
   const _delBtn = document.getElementById('selected-delete-btn');
   if (_delBtn) _delBtn.style.display = _ownable ? 'inline-flex' : 'none';
+  // Always close the panel so a staged file never carries over to another
+  // dataset. NOTE: the Restore BUTTON is deliberately not gated on
+  // state.isAdmin. That flag is a false negative for the common operator
+  // case — an admin key presented opaquely gets the anonymous whoami shape
+  // by contract (see bootSession), so isAdmin can read false on a credential
+  // that /api/admin/* accepts fine; the button then vanished for the one
+  // person who needed it. Recreate has the same admin-only route and is
+  // always visible; the server 403 is the real gate, and restoreDataset()
+  // turns it into a plain-language toast.
+  closeRestorePanel();
   // Cost-preview confirm line: when the create form's contextual box is
   // checked, re-fetch the estimate for THIS dataset's scale so the operator
   // sees the cost before creating the next contextual dataset.
@@ -1480,6 +1655,131 @@ async function downloadBlob(url, headers, filename, preparingMsg) {
   }
 }
 
+// -----------------------------------------------------------------------
+// Restore from backup — the UI counterpart of downloadBackup()
+// (POST /api/admin/datasets/import; re-embeds, so it is jobified exactly
+// like an upload and polled through the same upload-status surface).
+// -----------------------------------------------------------------------
+
+function closeRestorePanel() {
+  const panel = document.getElementById('restore-panel');
+  if (panel) panel.style.display = 'none';
+  for (const id of ['restore-file', 'restore-s3', 'restore-name', 'restore-password']) {
+    const el = document.getElementById(id);
+    if (el) el.value = '';
+  }
+  const ow = document.getElementById('restore-overwrite');
+  if (ow) ow.checked = false;
+}
+
+function toggleRestorePanel() {
+  const panel = document.getElementById('restore-panel');
+  if (!panel) return;
+  if (panel.style.display !== 'none') { closeRestorePanel(); return; }
+  panel.style.display = 'block';
+  const f = document.getElementById('restore-file');
+  if (f) f.focus();
+}
+
+async function restoreDataset() {
+  const fileEl = document.getElementById('restore-file');
+  const s3El = document.getElementById('restore-s3');
+  const nameEl = document.getElementById('restore-name');
+  const pwEl = document.getElementById('restore-password');
+  const owEl = document.getElementById('restore-overwrite');
+  const btn = document.getElementById('restore-submit-btn');
+
+  const file = (fileEl && fileEl.files && fileEl.files[0]) || null;
+  const s3Uri = ((s3El && s3El.value) || '').trim();
+  const newName = ((nameEl && nameEl.value) || '').trim();
+  const password = (pwEl && pwEl.value) || '';
+  const overwrite = !!(owEl && owEl.checked);
+
+  // Exactly one source: the two forms take different server paths (multipart
+  // stream vs server-side S3 download, which is the one without the upload
+  // cap), so silently preferring one would make the 413 story a lie.
+  if (file && s3Uri) { toast('Pick a backup file OR an s3:// URI — not both', 'error'); return; }
+  if (!file && !s3Uri) { toast('Pick a backup .tar.gz or paste its s3:// URI', 'error'); return; }
+  if (s3Uri && !/^s3:\/\/[^/]+\/.+/.test(s3Uri)) { toast('s3_uri must look like s3://bucket/key.tar.gz', 'error'); return; }
+
+  // Overwrite DELETES the target before unpacking (prepare_import), and a
+  // protected target additionally demands ITS password — say both out loud
+  // rather than surfacing a bare 403 afterwards.
+  if (overwrite) {
+    const target = newName || "the archive's own name";
+    if (!confirm(`Overwrite "${target}"?\n\nThe existing dataset (vectors + files) is deleted BEFORE the archive is unpacked. If that dataset is password-protected, put its password in the Password field.`)) return;
+  }
+
+  const label = file ? file.name : s3Uri;
+  if (btn) { btn.disabled = true; btn.textContent = 'Restoring…'; }
+  let job;
+  try {
+    if (file) {
+      const fd = new FormData();
+      fd.append('file', file);
+      if (newName) fd.append('new_name', newName);
+      if (password) fd.append('password', password);
+      if (overwrite) fd.append('overwrite', 'true');
+      job = await api('POST', '/api/admin/datasets/import', fd);
+    } else {
+      const body = { s3_uri: s3Uri, overwrite };
+      if (newName) body.new_name = newName;
+      if (password) body.password = password;
+      job = await api('POST', '/api/admin/datasets/import', body);
+    }
+  } catch (e) {
+    if (btn) { btn.disabled = false; btn.textContent = 'Restore'; }
+    // Three independent caps can fire (both transfer caps default to 1 GiB,
+    // the unpack cap to 8 GiB). Name the one that actually fired plus how to
+    // raise it — a bare "too large" would send the operator to the wrong knob.
+    if (e.status === 403) toast('Restore is admin-only — this credential cannot use /api/admin/*', 'error');
+    else if (e.status === 413) toast(`"${label}" is over MAX_UPLOAD_BYTES (browser upload, 1 GiB default). Raise MAX_UPLOAD_BYTES via extraEnv — or use the s3:// field if the archive is under MAX_REMOTE_DOWNLOAD_BYTES (also 1 GiB).`, 'error');
+    else if (e.status === 400 && /MAX_REMOTE_DOWNLOAD_BYTES/.test(e.message)) toast('The server-side fetch is over MAX_REMOTE_DOWNLOAD_BYTES (security.maxDownloadBytes, 1 GiB default) — raise that value, or upload the file directly if it is under MAX_UPLOAD_BYTES.', 'error');
+    else if (e.status === 400 && /MAX_IMPORT_EXTRACT_BYTES/.test(e.message)) toast('The archive unpacks past MAX_IMPORT_EXTRACT_BYTES (default 8 GiB) — raise it via extraEnv. The export side has no cap, so a big dataset can produce an archive these limits reject.', 'error');
+    else if (e.status === 409) toast(`${e.message} — tick "Overwrite existing" to replace it.`, 'error');
+    else toast(e.message, 'error');
+    return;
+  }
+
+  closeRestorePanel();
+  if (btn) { btn.disabled = false; btn.textContent = 'Restore'; }
+  const target = job.dataset;
+  // The password we just set protects the NEW dataset: seed the cache so
+  // selectDataset() does not re-prompt for a password the user just typed.
+  if (password) datasetPasswords[target] = password;
+  const hdr = password ? { 'X-Dataset-Password': password } : undefined;
+  const modeLabel = job.mode === 'text-replay' ? 'text replay' : 're-embedding files';
+  toast(`Restoring "${target}" (${modeLabel})…`);
+
+  const poll = async () => {
+    try {
+      const st = await api('GET', `/api/datasets/${encodeURIComponent(target)}/upload-status/${job.job_id}`,
+        undefined, 30000, hdr);
+      if (st.status === 'complete') {
+        const r = st.result || {};
+        const n = r.file_count !== undefined && r.file_count !== null ? r.file_count
+          : (r.documents !== undefined && r.documents !== null ? r.documents : st.processed_files);
+        toast(`Restored "${target}"${n !== undefined && n !== null ? ` (${n} item${n === 1 ? '' : 's'})` : ''}`);
+        await refreshVisibleLists();
+        if (!datasets.some(d => d.name === target)) {
+          try { await listDatasets(); } catch (e) { /* list refresh is best-effort */ }
+        }
+        await selectDataset(target);
+        if (typeof loadManageStats === 'function') loadManageStats();
+        return;
+      }
+      if (st.status === 'error') {
+        toast(`Restore failed: ${st.error || 'unknown error'}`, 'error');
+        await refreshVisibleLists();
+        return;
+      }
+      setTimeout(poll, 2000);
+    } catch (e) {
+      toast(e.message, 'error');
+    }
+  };
+  poll();
+}
 async function deleteDataset() {
   if (!selectedDataset) return;
   if (!confirm(`Delete dataset "${selectedDataset}"? This cannot be undone.`)) return;
@@ -3518,7 +3818,7 @@ async function initCaptionCheckboxes() {
 // backend). See the key-mode contract at the top of the main script.
 // =======================================================================
 
-const APP_TABS = ['datasets', 'access', 'admin', 'stats', 'inspector'];
+const APP_TABS = ['datasets', 'access', 'admin', 'stats', 'inspector', 'memory'];
 
 function switchAppTab(name) {
   if (!APP_TABS.includes(name)) name = 'datasets';
@@ -3536,6 +3836,7 @@ function switchAppTab(name) {
   try { history.replaceState(null, '', '#' + name); }
   catch (e) { location.hash = name; }
   if (name === 'stats') startStatsPolling(); else stopStatsPolling();
+  if (name === 'memory') ensureMemoryLoaded();
   if (name === 'access') {
     if (_accessListStale) {
       // A mutation landed while this tab was hidden — re-fetch before
@@ -3582,6 +3883,346 @@ function showStatsTab(show) {
   }
 }
 
+
+// ── Memory tab ────────────────────────────────────────────────────────────
+// Everything here is scoped to the CALLER: the server resolves the memory
+// dataset from the identity binding, so this page can never read another
+// user's store. The buttons are gated by the may_consolidate and is_admin keys
+// of /api/memory/summary (not the whoami flags); the server re-checks both on
+// every route, so hiding a button is a courtesy and never the gate.
+let _memoryLoaded = false;
+let _memoryJobId = null;
+const LS_MEM_JOB = "dsh_memory_job";
+function rememberMemoryJob(id) {
+  try { if (id) localStorage.setItem(LS_MEM_JOB, id); else localStorage.removeItem(LS_MEM_JOB); } catch (e) {}
+}
+function recallMemoryJob() {
+  try { return localStorage.getItem(LS_MEM_JOB); } catch (e) { return null; }
+}
+let _memoryPollTimer = null;
+
+function memEsc(value) {
+  return String(value == null ? "" : value).replace(/[&<>"]/g, function (c) {
+    return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c];
+  });
+}
+
+async function ensureMemoryLoaded(force) {
+  if (!force && _memoryLoaded) return;
+  const body = document.getElementById("memory-summary");
+  if (body) body.innerHTML = '<div class="empty-state"><span class="spinner"></span></div>';
+  try {
+    const s = await api("GET", "/api/memory/summary");
+    _memoryLoaded = true;
+    renderMemorySummary(s);
+  } catch (e) {
+    if (body) body.innerHTML = '<div class="empty-state">Could not load your memory: ' + memEsc(e && e.message || e) + "</div>";
+  }
+}
+
+function renderMemorySummary(s) {
+  const chip = document.getElementById("memory-dataset-chip");
+  if (chip) chip.textContent = s.dataset ? ("\u2605 " + s.dataset) : "no memory dataset bound";
+  const adminCard = document.getElementById("memory-admin-card");
+  if (adminCard) adminCard.style.display = s.is_admin ? "" : "none";
+  if (s.is_admin) { loadConsolidatorModel(s.consolidator); loadAdminMemoryJobs(); }
+  resumeMemoryJob();
+  const consCard = document.getElementById("memory-consolidate-card");
+  const body = document.getElementById("memory-summary");
+  if (!body) return;
+  if (!s.enabled) {
+    if (consCard) consCard.style.display = "none";
+    body.innerHTML = '<div class="empty-state">No memory dataset is bound to your identity. Bind one on the Access page (the \u2605) to see and consolidate your memory.</div>';
+    return;
+  }
+  const rows = (s.by_project || []).map(function (p) {
+    return "<tr><td>" + memEsc(p.project) + "</td><td>" + p.count + "</td><td>" + Number(p.chars || 0).toLocaleString() + "</td></tr>";
+  }).join("");
+  const kinds = Object.keys(s.by_kind || {}).map(function (k) { return memEsc(k) + ": " + s.by_kind[k]; }).join(" \u00b7 ");
+  body.innerHTML =
+    '<div style="display:flex;gap:24px;flex-wrap:wrap;margin-bottom:12px">' +
+    "<div><div class='muted' style='font-size:.75rem'>Memories</div><div style='font-size:1.4rem'>" + s.document_count + "</div></div>" +
+    "<div><div class='muted' style='font-size:.75rem'>Size</div><div style='font-size:1.4rem'>" + Math.round((s.total_chars || 0) / 4).toLocaleString() + " tok</div></div>" +
+    "<div><div class='muted' style='font-size:.75rem'>Newest</div><div style='font-size:.85rem'>" + memEsc((s.newest_ts || "\u2014").slice(0, 19)) + "</div></div>" +
+    "</div>" +
+    "<div class='muted' style='font-size:.8rem;margin-bottom:10px'>" + kinds + "</div>" +
+    '<table class="table"><thead><tr><th>Project</th><th>Memories</th><th>Chars</th></tr></thead><tbody>' + rows + "</tbody></table>";
+  if (!consCard) return;
+  consCard.style.display = s.may_consolidate ? "" : "none";
+  const status = document.getElementById("memory-plan-status");
+  if (status && s.may_consolidate) {
+    if (s.cooldown_remaining_seconds > 0) {
+      const mins = Math.ceil(s.cooldown_remaining_seconds / 60);
+      status.textContent = "Available again in about " + mins + " min (one run per " + Math.round((s.cooldown_seconds || 0) / 3600) + "h).";
+      const btn = document.getElementById("memory-plan-btn");
+      if (btn) btn.disabled = true;
+    } else {
+      status.textContent = "";
+      const btn = document.getElementById("memory-plan-btn");
+      if (btn) btn.disabled = false;
+    }
+  }
+}
+
+async function startMemoryPlan() {
+  const status = document.getElementById("memory-plan-status");
+  const out = document.getElementById("memory-plan-result");
+  if (out) out.innerHTML = "";
+  if (status) status.textContent = "Planning\u2026 this can take a few minutes.";
+  try {
+    const r = await api("POST", "/api/memory/consolidation/plan", {});
+    _memoryJobId = r.job_id;
+    rememberMemoryJob(r.job_id);
+    pollMemoryJob(r.job_id);
+  } catch (e) {
+    if (status) status.textContent = (e && e.message) || "Could not start the plan.";
+  }
+}
+
+function pollMemoryJob(jobId) {
+  if (_memoryPollTimer) clearTimeout(_memoryPollTimer);
+  const status = document.getElementById("memory-plan-status");
+  api("GET", "/api/memory/consolidation/jobs/" + encodeURIComponent(jobId)).then(function (j) {
+    if (j.status === "complete") {
+      if (status) status.textContent = "Plan ready.";
+      renderMemoryPlan(j);
+      return;
+    }
+    if (j.status === "error") {
+      if (status) status.textContent = "Plan failed: " + (j.error || "unknown error");
+      return;
+    }
+    // Show WHICH cluster is in flight: a single rewrite can run for minutes, and
+    // without this a working pass looks identical to a dead one.
+    let where = "";
+    if (j.current && j.current.project) {
+      where = " \u2014 " + j.current.project + (j.current.part ? " part " + j.current.part : "") +
+              " (" + Math.round((j.current.chars || 0) / 1000) + "k chars)";
+    }
+    const model = j.model ? " [" + j.model + "]" : "";
+    if (status) status.textContent = "Planning\u2026 " + (j.units_done || 0) + "/" + (j.units_total || 0) +
+      " clusters" + where + model + ", " + (j.additions || 0) + " cards so far.";
+    _memoryPollTimer = setTimeout(function () { pollMemoryJob(jobId); }, 3000);
+  }).catch(function (e) {
+    const msg = (e && e.message) || "Lost track of the plan.";
+    if (/404|Unknown memory consolidation job/i.test(msg)) { rememberMemoryJob(null); _memoryJobId = null; }
+    if (status) status.textContent = msg;
+  });
+}
+
+function renderMemoryPlan(j) {
+  const out = document.getElementById("memory-plan-result");
+  if (!out) return;
+  const res = j.result || {};
+  const stats = res.stats || {};
+  const clusters = res.clusters || [];
+  const rows = clusters.map(function (c) {
+    return "<tr><td>" + memEsc(c.project) + "</td><td>" + c.member_count + "</td><td>" + c.target_cards + "</td><td>" + Number(c.chars || 0).toLocaleString() + "</td></tr>";
+  }).join("");
+  out.innerHTML =
+    '<div class="muted" style="font-size:.85rem;margin-bottom:10px">' +
+    memEsc((stats.records_to_merge || 0) + " memories \u2192 " + (stats.cards_planned || 0) + " cards across " + (stats.projects_merged || 0) + " projects") +
+    "</div>" +
+    '<table class="table"><thead><tr><th>Project</th><th>Memories</th><th>Cards</th><th>Chars</th></tr></thead><tbody>' + rows + "</tbody></table>" +
+    '<div class="muted" style="font-size:.8rem;margin-top:10px">' +
+    memEsc((res.deletions || 0) + " source memories would be replaced. Nothing is written until an administrator applies this plan.") +
+    "</div>" +
+    (j.errors && j.errors.length ? '<div class="muted" style="font-size:.8rem;margin-top:8px">' + j.errors.length + " cluster(s) could not be rewritten and were left untouched.</div>" : "");
+  if (state.isAdmin && (res.additions || 0) > 0) {
+    const btn = document.createElement("button");
+    btn.className = "btn btn-primary btn-sm";
+    btn.style.marginTop = "12px";
+    btn.textContent = "Apply this plan (admin)";
+    btn.onclick = applyMemoryJob;
+    out.appendChild(btn);
+  }
+}
+
+async function applyMemoryJob() {
+  if (!_memoryJobId) return;
+  if (!confirm("Apply this consolidation? Source memories covered by the new cards will be deleted.")) return;
+  const out = document.getElementById("memory-plan-result");
+  try {
+    const r = await api("POST", "/api/memory/consolidation/apply", { job_id: _memoryJobId });
+    if (out) {
+      out.innerHTML = '<div class="muted" style="font-size:.85rem;white-space:pre-wrap">' + memEsc(memoryApplyReport(r)) + "</div>";
+    }
+    _memoryLoaded = false;
+  } catch (e) {
+    if (out) out.innerHTML = '<div class="muted" style="font-size:.85rem">Apply failed: ' + memEsc(e && e.message || e) + "</div>";
+  }
+}
+
+// Resume the last plan after a reload. Switching to an admin key reloads the
+// page, which used to lose the run entirely because the id was page-scoped.
+function resumeMemoryJob() {
+  if (_memoryJobId) return;
+  const saved = recallMemoryJob();
+  if (!saved) return;
+  _memoryJobId = saved;
+  pollMemoryJob(saved);
+}
+
+// Admin review queue: the plans users have built, with Apply. Without this an
+// admin had no way to discover a job id, so apply was unusable in practice.
+async function loadAdminMemoryJobs() {
+  const box = document.getElementById("memory-admin-jobs");
+  if (!box) return;
+  try {
+    const r = await api("GET", "/api/admin/memory/consolidation/jobs");
+    const jobs = (r.jobs || []).filter(function (j) { return j.status !== "planned"; });
+    if (!jobs.length) {
+      box.innerHTML = '<div class="muted" style="font-size:.8rem">No consolidation plans yet.</div>';
+      return;
+    }
+    box.innerHTML = '<table class="table"><thead><tr><th>Job</th><th>Owner</th><th>Status</th><th>Progress</th><th>Model</th><th></th></tr></thead><tbody>' +
+      jobs.map(function (j) {
+        const canApply = j.status === "complete" && (j.additions || 0) > 0;
+        const previewBtn = '<button class="btn btn-outline btn-sm" onclick="previewMemoryJob(\'' + j.job_id + '\')">Preview</button> ';
+        const btn = previewBtn + (canApply
+          ? '<button class="btn btn-primary btn-sm" onclick="applyAdminMemoryJob(\'' + j.job_id + '\')">Apply</button>'
+          : "");
+        const cur = (j.current && j.current.project) ? (" on " + j.current.project) : "";
+        return "<tr><td class='inline-code'>" + memEsc(j.job_id) + "</td><td>" + memEsc(j.owner || "") +
+          "</td><td>" + memEsc(j.status || "") + cur + "</td><td>" + (j.units_done || 0) + "/" + (j.units_total || 0) +
+          "</td><td>" + memEsc(j.model || "") + "</td><td>" + btn + "</td></tr>";
+      }).join("") + "</tbody></table>";
+  } catch (e) {
+    box.innerHTML = '<div class="muted" style="font-size:.8rem">Could not load jobs: ' + memEsc(e && e.message || e) + "</div>";
+  }
+}
+
+// An apply can "succeed" having written nothing. The counts alone looked like
+// success; the reason (every add silently dropped) was in the response and was
+// thrown away. Never report an apply without its errors and skips.
+function memoryApplyReport(r) {
+  const added = (r.added_ids || []).length;
+  const deleted = r.deleted || 0;
+  const errors = r.errors || [];
+  const rejected = r.rejected_additions || [];
+  const uncovered = r.skipped_uncovered || [];
+  const partial = r.skipped_partial_split || [];
+  let out = "Applied: " + added + " cards written, " + deleted + " sources deleted.";
+  if (!added) out = "APPLIED BUT NOTHING WAS WRITTEN. " + out;
+  if (errors.length) out += "\n\n" + errors.length + " error(s):\n" + errors.slice(0, 3).join("\n");
+  if (rejected.length) out += "\n\n" + rejected.length + " addition(s) rejected: " + (rejected[0].reason || "");
+  if (uncovered.length) out += "\n\n" + uncovered.length + " source(s) not covered by any card";
+  if (partial.length) out += "\n\n" + partial.length + " source(s) left whole (partial split memory)";
+  return out;
+}
+
+// Read the cards before approving ~900 deletions. Samples are spread across
+// the proposal, so a bad cluster late in the run still surfaces.
+async function previewMemoryJob(jobId) {
+  const box = document.getElementById("memory-admin-preview");
+  if (!box) return;
+  box.innerHTML = '<div class="muted" style="font-size:.8rem"><span class="spinner"></span> loading cards\u2026</div>';
+  try {
+    const r = await api("GET", "/api/memory/consolidation/jobs/" + encodeURIComponent(jobId) + "/preview?limit=3&chars=1400");
+    let html = '<div class="muted" style="font-size:.8rem;margin-bottom:8px">' +
+      memEsc(jobId) + " \u2014 " + r.cards + " cards, " + r.deletions + " sources to delete" +
+      (r.model ? " \u00b7 " + memEsc(r.model) : "") + "</div>";
+    (r.samples || []).forEach(function (c) {
+      html += '<div class="card" style="margin-bottom:8px;padding:10px">' +
+        '<div class="muted" style="font-size:.75rem;margin-bottom:6px">card ' + c.index +
+        " \u00b7 " + c.chars + " chars \u00b7 covers " + c.covers + " memories</div>" +
+        '<pre style="white-space:pre-wrap;font-size:.78rem;margin:0">' + memEsc(c.text) + "</pre></div>";
+    });
+    box.innerHTML = html;
+  } catch (e) {
+    box.innerHTML = '<div class="muted" style="font-size:.8rem">Could not preview: ' + memEsc(e && e.message || e) + "</div>";
+  }
+}
+
+async function applyAdminMemoryJob(jobId) {
+  if (!confirm("Apply plan " + jobId + "? Source memories covered by the new cards will be deleted.")) return;
+  try {
+    const r = await api("POST", "/api/memory/consolidation/apply", { job_id: jobId });
+    alert(memoryApplyReport(r));
+    loadAdminMemoryJobs();
+  } catch (e) {
+    alert("Apply failed: " + (e && e.message || e));
+  }
+}
+
+async function resetMemoryCooldown() {
+  const input = document.getElementById("memory-reset-identity");
+  const st = document.getElementById("memory-reset-status");
+  const name = (input && input.value || "").trim();
+  if (!name) { if (st) st.textContent = "enter a client name"; return; }
+  try {
+    const r = await api("POST", "/api/admin/memory/consolidation/reset", { identity: name });
+    if (st) st.textContent = r.cleared ? ("cleared " + name) : ("no stamp for " + name);
+  } catch (e) {
+    if (st) st.textContent = (e && e.message) || "failed";
+  }
+}
+
+function loadConsolidatorModel(cfg) {
+  const s = cfg || {};
+  const url = document.getElementById("memory-model-url");
+  const name = document.getElementById("memory-model-name");
+  const status = document.getElementById("memory-model-status");
+  if (url) url.value = s.url || "";
+  if (name) name.value = s.model || "";
+  if (status) {
+    status.textContent = s.configured
+      ? ("using " + (s.model || s.url) + (s.has_api_key ? "" : " (no API key saved)"))
+      : "using the deployment model";
+  }
+}
+
+async function testConsolidatorModel() {
+  const url = (document.getElementById("memory-model-url") || {}).value || "";
+  const name = (document.getElementById("memory-model-name") || {}).value || "";
+  const key = (document.getElementById("memory-model-key") || {}).value || "";
+  const status = document.getElementById("memory-model-status");
+  if (status) status.textContent = "testing\u2026";
+  try {
+    const payload = { url: url, model: name };
+    if (key) payload.api_key = key;
+    const r = await api("POST", "/api/admin/memory/consolidator/test", payload);
+    if (!status) return;
+    if (r.ok) {
+      status.textContent = "OK \u2014 " + r.base + " serves " + (r.served_models || []).join(", ");
+    } else if ((r.served_models || []).length) {
+      status.textContent = "model id not served. available: " + r.served_models.join(", ");
+    } else {
+      status.textContent = "FAILED \u2014 " + (r.error || "no models returned");
+    }
+  } catch (e) {
+    if (status) status.textContent = "FAILED \u2014 " + (e && e.message || e);
+  }
+}
+
+async function saveConsolidatorModel() {
+  const url = (document.getElementById("memory-model-url") || {}).value || "";
+  const name = (document.getElementById("memory-model-name") || {}).value || "";
+  const key = (document.getElementById("memory-model-key") || {}).value || "";
+  const status = document.getElementById("memory-model-status");
+  try {
+    const payload = { url: url, model: name };
+    if (key) payload.api_key = key;
+    const cfg = await api("PUT", "/api/admin/memory/consolidator", payload);
+    const keyInput = document.getElementById("memory-model-key");
+    if (keyInput) keyInput.value = "";
+    loadConsolidatorModel(cfg);
+    if (status) status.textContent = cfg.configured ? "saved" : "using the deployment model";
+  } catch (e) {
+    if (status) status.textContent = (e && e.message) || "Could not save.";
+  }
+}
+
+async function clearConsolidatorModel() {
+  const status = document.getElementById("memory-model-status");
+  try {
+    const cfg = await api("PUT", "/api/admin/memory/consolidator", { clear: true });
+    loadConsolidatorModel(cfg);
+    if (status) status.textContent = "using the deployment model";
+  } catch (e) {
+    if (status) status.textContent = (e && e.message) || "Could not clear.";
+  }
+}
 // flags.can_create_datasets === false → grey out dataset creation with a
 // tooltip. No flags (older backend) → leave the form enabled and let the
 // server's own 403 speak.

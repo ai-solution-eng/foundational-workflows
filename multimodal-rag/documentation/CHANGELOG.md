@@ -3,6 +3,44 @@
 All notable changes to this project are tracked here. Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 
+## [Unreleased] — 2026-11-30 — Dataset Restore in the management UI
+
+### Added
+
+- **Restore… on the selected-dataset card** — the missing inverse of the Backup button. It drives
+  `POST /api/admin/datasets/import` from the browser and accepts either the export `.tar.gz` or an
+  `s3://` URI (the shape the backup CronJob writes), so a scheduled backup can be restored without
+  a shell. Two source fields on purpose — the browser upload (capped by `MAX_UPLOAD_BYTES`) and
+  the server-side S3 fetch (capped by `MAX_REMOTE_DOWNLOAD_BYTES` = `security.maxDownloadBytes`),
+  both 1 GiB by default and both raisable — so the URI field's value is skipping the upload from
+  the operator's machine, not a larger allowance. The panel and the 413/400 messages name
+  whichever cap fired and how to raise it. A restore also refuses archives that
+  unpack past `MAX_IMPORT_EXTRACT_BYTES` (8 GiB) or 20k members. The asymmetry is deliberate to
+  document, not to hide: the EXPORT side has no cap, so a dataset larger than these limits backs
+  up fine and then cannot be restored until they are raised. Overwrite is OFF by
+  default and behind a confirm that says the target is deleted before unpacking (and that a
+  protected target needs its own password); the optional password protects the RESTORED dataset,
+  which is otherwise unprotected because the export strips the hash. Progress rides the existing
+  `upload-status/{job_id}` poll, and the restored dataset is selected when the job completes.
+  The button only renders for admin credentials (the route is `/api/admin/*`) and is hidden, not
+  left to 403, for everyone else.
+
+### Changed
+
+- **Selected-dataset actions are a two-row fixed-width grid** instead of one ragged run of buttons:
+  `Configuration / Backup / Restore / Download Docs` above `Documents / Recreate / Delete`. Backup
+  and its inverse Restore are adjacent; a hidden button (Delete for non-owners, Restore for
+  non-admins) closes up rather than leaving a hole; `minmax(0, 152px)` columns shrink on narrow
+  viewports instead of overflowing. Every button keeps its hover description, and Documents/Delete
+  gained one. Note the class is `.dataset-toolbar` — `.dataset-actions` was already the row-level
+  action cluster elsewhere in the sheet and would have overridden the grid on source order.
+- **`security.maxDownloadBytes` 512 MiB → 1 GiB** (`536870912` → `1073741824`) in all three
+  charts, the configmap fallback and the `MAX_REMOTE_DOWNLOAD_BYTES` code default, so the
+  server-side restore fetch and the 1 GiB browser-upload cap finally agree. This is the same
+  knob that bounds every remote download (batch-URL ingest, media fetches) — the SSRF
+  blast-radius guard, now at parity with uploads. Gitignored site overlays
+  (`helm*/local/values.<site>.yaml`) still pin the old 512 MiB until bumped per site.
+
 ## [Unreleased] — 2026-11-18 — vLLM 0.31 compatibility: per-request mm_processor_kwargs are opt-in
 
 ### Fixed

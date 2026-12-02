@@ -4,9 +4,9 @@ build-backend = "hatchling.build"
 
 [project]
 name = "multimodal-rag"
-version = "6.5.2"
+version = "6.6.6"
 description = "Multimodal RAG MCP server — ingestion, hybrid retrieval (dense + bm25), memory"
-requires-python = ">=3.12"
+requires-python = ">=3.14"
 # Dependency source of truth for the IMAGE is docker/requirements.txt (the
 # Dockerfile installs from it directly).  This list mirrors it so local
 # editable installs and test runs resolve the same environment.

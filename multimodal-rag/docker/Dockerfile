@@ -1,11 +1,11 @@
 # syntax=docker/dockerfile:1
 # (the syntax directive above is required for ADD --checksum below — P2-28)
 # P2-33 (2026-11-20 audit): the shipped interpreter must be the interpreter CI
-# tests. CI (faithfulness-gate) runs Python 3.12 and pyproject floors 3.12 —
+# tests. CI (faithfulness-gate) runs Python 3.14 and pyproject floors 3.14 —
 # the image had drifted to 3.14, so NOTHING tested the shipped interpreter and
 # 3.14-only behaviour (the qdrant-client asyncio deprecation warning) was
 # invisible to CI. If the image ever moves again, move CI in the same commit.
-FROM python:3.12-slim AS builder
+FROM python:3.14.10-slim-trixie@sha256:22eafb370920ad8b429e0aec3fff433e0669968519f5d60469d83729c138b28b AS builder
 
 WORKDIR /app
 
@@ -42,7 +42,7 @@ COPY src/ src/
 
 ENV PYTHONPATH=/app/src
 
-FROM python:3.12-slim
+FROM python:3.14.10-slim-trixie@sha256:22eafb370920ad8b429e0aec3fff433e0669968519f5d60469d83729c138b28b
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     curl ca-certificates ffmpeg tesseract-ocr && \
@@ -53,7 +53,7 @@ RUN groupadd -g 1000 app && \
     useradd -u 1000 -g app -m -s /bin/bash app && \
     mkdir -p /data && chown app:app /data
 
-COPY --from=builder /usr/local/lib/python3.12/site-packages /usr/local/lib/python3.12/site-packages
+COPY --from=builder /usr/local/lib/python3.14/site-packages /usr/local/lib/python3.14/site-packages
 COPY --from=builder /usr/local/bin /usr/local/bin
 COPY --from=builder /app /app
 RUN chmod -R a+rX /app

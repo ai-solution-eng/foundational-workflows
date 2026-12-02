@@ -920,7 +920,7 @@ is kept and the error logged. When `CONFIG_DIR` is unset (e.g. local runs) behav
 - `INGEST_BLOCK_PRIVATE_HOSTS` blocks private/loopback/link-local targets — **on by default**. `s3://` downloads are unaffected (only `http(s)://`).
 - `INGEST_ALLOW_HOSTS` is an authoritative allowlist: listed hosts bypass the private-block (how in-cluster MinIO/internal ingestions are permitted); when set, hosts not listed are rejected.
 - `MAX_URL_REDIRECTS` (default 5) — every redirect hop is re-checked against the policy, so a public URL can't bounce into an internal address.
-- `MAX_REMOTE_DOWNLOAD_BYTES` (default 512 MiB) — streams are aborted past this.
+- `MAX_REMOTE_DOWNLOAD_BYTES` (default 1 GiB) — streams are aborted past this.
 
 **Upload caps:** multipart uploads (dataset files + staging) abort past `MAX_UPLOAD_BYTES` (default 1 GiB). Non-media staged/dataset files are served with `Content-Disposition: attachment` so crafted HTML/SVG can't execute in the origin. The `RAG_API_KEY` gate exempts only health/probes, `/metrics`, the HTML pages, and media/staging serving, matched by explicit route (not prefix matching) -
 everything else, including all `/api/admin/*` routes (recreate, import, backfill), requires the key; the value is present in the pod env (`RAG_API_KEY`), so in-cluster automation can kubectl exec + curl with it, no secret lookup needed.

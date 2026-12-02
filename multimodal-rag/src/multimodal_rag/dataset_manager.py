@@ -1243,7 +1243,7 @@ def _expand_urls(raw_urls: list[str]) -> list[str]:
 # Hard cap on a single remote/S3 download in bytes.  Streams are aborted past
 # this bound so a mislabelled/malicious URL cannot exhaust memory or fill the
 # PVC.  ``0`` disables the cap.
-_MAX_REMOTE_DOWNLOAD_BYTES = max(0, int(os.environ.get("MAX_REMOTE_DOWNLOAD_BYTES", str(512 * 1024 * 1024))))
+_MAX_REMOTE_DOWNLOAD_BYTES = max(0, int(os.environ.get("MAX_REMOTE_DOWNLOAD_BYTES", str(1024 * 1024 * 1024))))
 
 # Max http(s) redirect hops followed during URL ingest (each hop is re-checked
 # against the URL policy).

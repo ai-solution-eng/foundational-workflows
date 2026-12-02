@@ -159,7 +159,7 @@ All of these render into the ConfigMap as hardening env vars; defaults are in `h
 | Key | Default | Effect |
 |---|---|---|
 | `security.mediaTokenTtl` | `3600` | Lifetime (seconds) of the HMAC token on a returned media URL |
-| `security.maxDownloadBytes` | `536870912` (512 MiB) | Per remote/S3 download cap — the stream is aborted past it (SSRF blast-radius guard) |
+| `security.maxDownloadBytes` | `1073741824` (1 GiB) | Per remote/S3 download cap — the stream is aborted past it (SSRF blast-radius guard) |
 | `security.archiveMaxTotalBytes` / `archiveMaxMemberBytes` / `archiveMaxEntries` | 2 GiB / 1 GiB / 10000 | Zip/tar/rar unpacked-size and entry caps, nested archives included (zip-bomb guard) |
 | `security.mediaAllowPathPrefixes` | `/data/datasets:/data/staging` | The `file://` prefixes the MCP `inspect_media` / audio-query tools may read; fail-closed when unset |
 | `security.blockPrivateHosts` | `true` | Reject http(s) URLs that resolve to private/link-local ranges — for ingest **and** query-time media. Every fetch connects to the IP the policy validated (DNS-rebinding pin) |
