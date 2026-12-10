@@ -24,7 +24,7 @@ from multimodal_rag.input_processing import (
 )
 from multimodal_rag.utils.logging_utils import setup_logger
 from multimodal_rag.utils.pcai_models import (
-    cohere_transcribe_3_2b,
+    cohere_transcribe_2_0,
     deepseek_v4_flash_280B,
     gemma4_31B,
     qwen3_vl_8B,
@@ -210,7 +210,7 @@ def main() -> None:
         embedder=qwen3_vl_8B,
         reranker=qwen3_vl_reranker_8B,
         vlm=gemma4_31B,
-        asr=cohere_transcribe_3_2b,
+        asr=cohere_transcribe_2_0,
         caption_with_vlm=True,
         remote=True,
         vector_store={

@@ -395,7 +395,7 @@ When a HuggingFace tokenizer is bundled (`tokenizer_type="HuggingFace"`), all te
 
 **Native modalities:** text, image, video
 
-**Audio handling:** Audio is not natively supported by the embedder. The **Preprocessor** converts audio → text via ASR (Cohere Transcribe 03-2026) before embedding.
+**Audio handling:** Audio is not natively supported by the embedder. The **Preprocessor** converts audio → text via ASR (Cohere Transcribe 2.0) before embedding.
 
 **Image/video handling:** Images and videos in retrieved documents can be passed through to the LLM natively (if the LLM supports them) or converted to text descriptions via a VLM (Gemma 4 31B) by the **Postprocessor**.
 
@@ -1100,7 +1100,8 @@ Factory functions `build_embedder()`, `build_reranker()`, `build_vlm()`, `build_
 | `qwen3_vl_8B` | EmbeddingModel | Multimodal embeddings (default) |
 | `qwen3_vl_reranker_8B` | RerankerModel | Cross-encoder reranker (default) |
 | `whisper_large_v3_turbo` | VoiceModel | ASR (not deployed) |
-| `cohere_transcribe_3_2b` | VoiceModel | ASR (default) |
+| `cohere_transcribe_2_0` | VoiceModel | ASR (default) |
+| `cohere_transcribe_3_2b` | VoiceModel | ASR (retired - endpoint deleted) |
 | `qwen3_tts_1_7B` | VoiceModel | TTS with 9 supported voices (not deployed) |
 | `fish_s2_pro_4B` | VoiceModel | TTS (not deployed) |
 

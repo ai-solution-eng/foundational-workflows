@@ -23,6 +23,7 @@ _CATALOG_NAMES = frozenset(
         "qwen3_vl_8B",
         "qwen3_vl_reranker_8B",
         "whisper_large_v3_turbo",
+        "cohere_transcribe_2_0",
         "cohere_transcribe_3_2b",
         "qwen3_tts_1_7B",
         "fish_s2_pro_4B",
@@ -59,6 +60,7 @@ def __getattr__(name: str) -> Any:
 
 
 __all__ = [
+    "cohere_transcribe_2_0",
     "cohere_transcribe_3_2b",
     "deepseek_v4_flash_280B",
     "gemma4_31B",

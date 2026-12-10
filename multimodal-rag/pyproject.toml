@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "multimodal-rag"
-version = "6.6.6"
+version = "6.7.0"
 description = "Multimodal RAG MCP server — ingestion, hybrid retrieval (dense + bm25), memory"
 requires-python = ">=3.14"
 # Dependency source of truth for the IMAGE is docker/requirements.txt (the
@@ -13,8 +13,10 @@ requires-python = ">=3.14"
 dependencies = [
     "fastapi>=0.110.0",
     "uvicorn[standard]>=0.29.0",
-    "gunicorn>=21.2.0",
-    "jinja2>=3.1.0",
+    # SEC (CVE-2024-1135): fixed in 22.0.0; 27.0.1 newest release (2026-11).
+    "gunicorn>=27.0.1",
+    # SEC (CVE-2024-22195): fixed in 3.1.3; 3.1.6 is the newest release.
+    "jinja2>=3.1.6",
     "python-multipart>=0.0.9",
     "aiofiles>=23.0.0",
     "qdrant-client>=1.19.0,<2",
@@ -22,7 +24,8 @@ dependencies = [
     "openai-agents>=0.20.0",
     "httpx2>=2.12.0",
     "mcp>=2.0.0",
-    "cryptography>=42.0.0",
+    # SEC (CVE-2024-26130): fixed in 42.0.4; 51.0.1 is the newest release (2026-12).
+    "cryptography>=51.0.1",
 ]
 
 [tool.setuptools.packages.find]

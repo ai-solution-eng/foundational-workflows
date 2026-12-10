@@ -38,6 +38,7 @@ from multimodal_rag.utils.logging_utils import logging
 logger = logging.getLogger(__name__)
 
 WEBHOOK_URL_ENV = "RAG_WEBHOOK_URL"
+# nosemgrep: AEGIS-SAST-015 — env-var NAME, not a credential
 WEBHOOK_SECRET_ENV = "RAG_WEBHOOK_SECRET"
 WEBHOOK_TIMEOUT_ENV = "RAG_WEBHOOK_TIMEOUT"
 WEBHOOK_TIMEOUT_DEFAULT = 5.0

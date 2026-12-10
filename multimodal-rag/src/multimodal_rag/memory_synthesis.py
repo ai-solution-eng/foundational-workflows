@@ -246,9 +246,14 @@ def plan_synthesis(index: list[dict], *, config: dict | None = None) -> dict:
         if len(members) < cfg["min_cluster_size"]:
             skipped.append({"project": project, "reason": "below-min-cluster-size", "member_count": len(members)})
             continue
-        target_cards = math.ceil(len(members) / cfg["records_per_card"])
-        target_cards = max(1, min(target_cards, cfg["max_cards_per_cluster"]))
         for part, chunk in enumerate(_split_by_chars(members, cfg["max_cluster_chars"]), start=1):
+            # The card target belongs to the PART, not the project.  Reusing the
+            # project-wide target for every part multiplied the plan by the
+            # number of parts: the 2026-12-01 run planned 389 cards for 1,027
+            # records (2.6 per card) where records_per_card=12 implies ~86, and
+            # so reduced the store only 3.4x instead of ~7x.
+            part_cards = math.ceil(len(chunk) / cfg["records_per_card"])
+            part_cards = max(1, min(part_cards, cfg["max_cards_per_cluster"]))
             clusters.append(
                 {
                     "project": project,
@@ -256,7 +261,7 @@ def plan_synthesis(index: list[dict], *, config: dict | None = None) -> dict:
                     "member_ids": [str(row["memory_id"]) for row in chunk],
                     "member_count": len(chunk),
                     "chars": sum(int(row.get("chars") or 0) for row in chunk),
-                    "target_cards": max(1, min(target_cards, len(chunk))),
+                    "target_cards": part_cards,
                     "topic_hint": _topic_hint(chunk),
                 }
             )
@@ -645,6 +650,7 @@ def apply_synthesis(
         "would_delete": deletable if dry_run else [],
         "added_ids": [],
         "deleted": 0,
+        "not_found": [],
         "rejected_additions": rejected_additions,
         "skipped_protected": blocked_protected,
         "skipped_uncovered": uncovered,
@@ -675,8 +681,17 @@ def apply_synthesis(
     if withheld:
         result["skipped_uncovered"] = list(result["skipped_uncovered"]) + withheld
     if final_deletions:
+        # Count what was ACTUALLY there.  ``delete_documents`` returns the number
+        # of ids SUBMITTED, so re-applying an old plan reported "888 deleted"
+        # over ids an earlier apply had already removed — and the response is the
+        # only audit trail the admin gets, so it must not invent deletions.
         try:
-            result["deleted"] = int(dm.delete_documents(dataset, final_deletions) or 0)
+            if hasattr(dm, "delete_documents_report"):
+                report = dm.delete_documents_report(dataset, final_deletions)
+                result["deleted"] = len(report.get("deleted") or [])
+                result["not_found"] = list(report.get("not_found") or [])
+            else:  # a test double, or an older manager
+                result["deleted"] = int(dm.delete_documents(dataset, final_deletions) or 0)
         except Exception as exc:  # reported, never fatal
             result["errors"].append(f"delete_documents: {exc}")
     return result

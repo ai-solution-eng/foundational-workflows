@@ -47,6 +47,7 @@ logger = logging.getLogger(__name__)
 CLIENTS_ENV = "RAG_API_KEY_CLIENTS"
 ACLS_ENV = "RAG_DATASET_ACLS"
 # REST admin key (single). The MCP key set comes from mcp_auth.configured_keys.
+# nosemgrep: AEGIS-SAST-015 — env-var NAME, not a credential
 REST_API_KEY_ENV = "RAG_API_KEY"
 ALL_DATASETS = "*"
 

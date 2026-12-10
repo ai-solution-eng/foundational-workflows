@@ -127,7 +127,7 @@ models:
     name: Qwen/Qwen3.8-27B-FP8
     url: "https://<vlm-endpoint>"
   asr:                            # optional — audio transcription
-    name: CohereLabs/cohere-transcribe-03-2026
+    name: CohereLabs/cohere-transcribe-2.0
     url: "https://<asr-endpoint>"
 ```
 

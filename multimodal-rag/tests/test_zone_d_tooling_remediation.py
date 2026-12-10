@@ -607,6 +607,7 @@ def _load_poll_helper(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     namespace: dict[str, Any] = {"time": clock, "os": os}
     # The script cannot be imported (it prompts for secrets at module level), so only
     # the poll helpers are compiled and executed here: no third-party code, no I/O.
+    # nosemgrep: AEGIS-LLM-002 — only the poll helpers are compiled+executed; the module prompts for secrets at import
     exec(compile(ast.Module(body=body, type_ignores=[]), "<migrate-my-memory>", "exec"), namespace)  # noqa: S102
     namespace["_clock"] = clock
     return namespace

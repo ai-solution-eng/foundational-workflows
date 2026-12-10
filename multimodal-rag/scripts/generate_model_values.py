@@ -54,7 +54,7 @@ ROLES = {
     "embedder": ("qwen3_vl_8B", "embedderApiKey"),
     "reranker": ("qwen3_vl_reranker_8B", "rerankerApiKey"),
     "vlm": ("qwen38_27B", "vlmApiKey"),
-    "asr": ("cohere_transcribe_3_2b", "asrApiKey"),
+    "asr": ("cohere_transcribe_2_0", "asrApiKey"),
 }
 
 # Extra params surfaced for the embedding model (mirrors the values form).

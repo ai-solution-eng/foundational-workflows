@@ -161,6 +161,9 @@ else
   TOKEN=""
   MISSES=""
   for ns in "${NS_CANDIDATES[@]}"; do
+    # Not a literal credential: the token is read from the cluster Secret at runtime by
+    # fetch_token_from_ns.  Heuristic scanners flag the assignment SHAPE; there is no
+    # value here to rotate.
     if TOKEN="$(fetch_token_from_ns "$ns")" && [ -n "$TOKEN" ]; then
       NS="$ns"
       break

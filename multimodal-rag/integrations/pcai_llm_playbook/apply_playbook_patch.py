@@ -111,6 +111,13 @@ PROMPT_TAIL_NEW = (
     + ")"
 )
 PROMPT_APPEND_MARK = "    + PLAYBOOK_PROMPT\n)"
+#: The same addendum applied INLINE - appended to the last string literal
+#: instead of on its own line ("...every one seen." + PLAYBOOK_PROMPT). The
+#: effect is identical, but the own-line marker cannot see it and the tail
+#: anchor no longer matches, so without this the patcher reports a drifted
+#: gateway on a tree that is already correct (2026-12-02: the live
+#: PCAI_LLM distiller carries the inline form).
+PROMPT_APPEND_MARK_INLINE = '" + PLAYBOOK_PROMPT\n)'
 
 # Edit 5 - the memory_write overlay helper, inserted before
 # build_add_memory_arguments. Imports are lazy (inside the function) on
@@ -523,6 +530,10 @@ def _edit_prompt_append(text: str | None) -> tuple[Edit, str | None]:
     if PROMPT_APPEND_MARK in text:
         edit.status = "applied"
         edit.detail = "prompt already ends with + PLAYBOOK_PROMPT"
+        return edit, text
+    if PROMPT_APPEND_MARK_INLINE in text:
+        edit.status = "applied"
+        edit.detail = "prompt already ends with the inline + PLAYBOOK_PROMPT addendum"
         return edit, text
     if text.count(PROMPT_TAIL_ANCHOR) != 1:
         edit.status = "broken"

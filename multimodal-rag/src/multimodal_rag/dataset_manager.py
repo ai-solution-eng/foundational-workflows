@@ -2081,8 +2081,14 @@ class DatasetManager:
         headers: dict[str, str] = {}
         if model.api_key:
             headers["Authorization"] = f"Bearer {model.api_key}"
+        # Fleet TLS policy: REMOTE_CA_BUNDLE (platform CA) re-enables verification, protecting
+        # the bearer key in flight; unset keeps the warned-once legacy self-signed fallback.
+        # Lazy import: keeps the model-client stack (tokenizers/agents) off this module's
+        # import path; it is only needed when a probe actually runs.
+        from multimodal_rag.utils.pcai_model_classes import _client_verify
+
         try:
-            with httpx2.Client(verify=False, timeout=5.0) as client:
+            with httpx2.Client(verify=_client_verify(remote=True), timeout=5.0) as client:
                 resp = client.get(url + "/v1/models", headers=headers)
                 resp.raise_for_status()
                 logger.info(
@@ -6441,6 +6447,25 @@ class DatasetManager:
             "not_found": [d for d in clean if d not in existing_set],
             "exact": True,
         }
+
+    def existing_document_ids(self, dataset_name: str, doc_ids: list[str]) -> list[str] | None:
+        """Which of these point ids exist right now (probe only — deletes nothing).
+
+        A consolidation plan is built from a snapshot, and an admin may open it
+        hours (or a rollout) later.  The page says "888 sources to delete";
+        unless something can say how many of those still exist, a plan whose
+        sources an earlier apply already removed reads as a live threat.
+
+        Returns None when the probe itself failed (unknown, not "none").
+        """
+        clean = [str(doc_id) for doc_id in (doc_ids or []) if str(doc_id)]
+        if not clean:
+            return []
+        rag = self._get_rag(dataset_name)
+        vs = rag.vector_store
+        assert vs is not None and not isinstance(vs, dict)
+        qvs = cast("QdrantVectorStore", vs)
+        return self._existing_point_ids(qvs._client, qvs.collection_name, clean)
 
     def delete_documents(self, dataset_name: str, doc_ids: list[str]) -> int:
         """Delete multiple documents by Qdrant point ID in one batched call.

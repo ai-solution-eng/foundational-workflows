@@ -276,6 +276,7 @@ def _run_unlock(ttl, monkeypatch):
     monkeypatch.setattr(mcp, "get_manager", lambda: _StubDM())
     token = mcp._client_id_ctx.set("caller-T")
     try:
+        # nosemgrep: AEGIS-LLM-010 — a stub access store's hardcoded test password, not a real credential
         return asyncio.run(mcp.unlock_dataset(dataset_name="ds", password="correct-pw", ttl=ttl))
     finally:
         mcp._client_id_ctx.reset(token)

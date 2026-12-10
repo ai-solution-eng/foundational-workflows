@@ -56,6 +56,7 @@ logger = logging.getLogger(__name__)
 # open exactly as before, with a loud startup warning. The UNIVERSAL
 # MCP_API_KEYS is honored alongside RAG_API_KEYS (key sets unioned,
 # constant-time compares); comma-separated keys = the rotation story.
+# nosemgrep: AEGIS-SAST-015 — env-var NAME, not a credential
 RAG_API_KEYS_ENV = "RAG_API_KEYS"
 AUTH_ENV_NAMES = (UNIVERSAL_API_KEYS_ENV, RAG_API_KEYS_ENV)
 

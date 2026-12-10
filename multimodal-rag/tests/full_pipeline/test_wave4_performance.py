@@ -594,6 +594,7 @@ def _write_text_files(base_path: str, n: int, *, tag: str) -> list[tuple[str, st
     entries = []
     for i in range(n):
         p = Path(base_path) / f"{tag}_{i}.txt"
+        # nosemgrep: AEGIS-LLM-001 — this is Path.write_text of a test fixture, not SQL
         p.write_text(f"{tag} document {i} — " + ("lorem ipsum dolor sit amet " * (3 + i)))
         entries.append((str(p), p.name))
     return entries

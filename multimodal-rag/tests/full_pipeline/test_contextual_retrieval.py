@@ -247,8 +247,10 @@ def test_real_text_gate_on_marker_free_text() -> None:
     doesn't match the caption/placeholder regexes) and context text must be
     BM25-indexable."""
     line = "[Document context]: A page from the transformer paper."
+    # nosemgrep: AEGIS-LLM-001 — text-gate helper call in an assertion, not SQL
     assert _has_real_text(f"{line}\nreal content") is True
     # BM25 lane keeps the context words (they are real lexical signal).
+    # nosemgrep: AEGIS-LLM-001 — BM25 helper call in an assertion, not SQL
     assert "transformer" in _bm25_indexable_text(f"{line}\nreal content")
 
 

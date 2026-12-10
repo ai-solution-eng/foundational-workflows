@@ -4071,11 +4071,16 @@ async function loadAdminMemoryJobs() {
   try {
     const r = await api("GET", "/api/admin/memory/consolidation/jobs");
     const jobs = (r.jobs || []).filter(function (j) { return j.status !== "planned"; });
+    // A row the server could not summarise is REPORTED, never dropped
+    // silently: "no plans yet" over a hidden plan is how this queue fails.
+    const unreadable = r.unreadable
+      ? '<div class="muted" style="font-size:.8rem;color:#c66">' + r.unreadable + " plan(s) could not be read \u2014 see the server log.</div>"
+      : "";
     if (!jobs.length) {
-      box.innerHTML = '<div class="muted" style="font-size:.8rem">No consolidation plans yet.</div>';
+      box.innerHTML = unreadable + '<div class="muted" style="font-size:.8rem">No consolidation plans yet.</div>';
       return;
     }
-    box.innerHTML = '<table class="table"><thead><tr><th>Job</th><th>Owner</th><th>Status</th><th>Progress</th><th>Model</th><th></th></tr></thead><tbody>' +
+    box.innerHTML = unreadable + '<table class="table"><thead><tr><th>Job</th><th>Owner</th><th>Status</th><th>Progress</th><th>Model</th><th></th></tr></thead><tbody>' +
       jobs.map(function (j) {
         const canApply = j.status === "complete" && (j.additions || 0) > 0;
         const previewBtn = '<button class="btn btn-outline btn-sm" onclick="previewMemoryJob(\'' + j.job_id + '\')">Preview</button> ';
@@ -4096,6 +4101,12 @@ async function loadAdminMemoryJobs() {
 // success; the reason (every add silently dropped) was in the response and was
 // thrown away. Never report an apply without its errors and skips.
 function memoryApplyReport(r) {
+  if (r && r.already_applied) {
+    return "Already applied \u2014 nothing written, nothing deleted.\n\n" +
+      (r.cards_present || 0) + " cards from pass " + (r.pass_id || "?") +
+      " are already in the store, and none of the " + (r.sources_total || 0) +
+      " sources this plan names still exist. The plan is now marked applied and will drop out of the queue.";
+  }
   const added = (r.added_ids || []).length;
   const deleted = r.deleted || 0;
   const errors = r.errors || [];
@@ -4119,7 +4130,16 @@ async function previewMemoryJob(jobId) {
   box.innerHTML = '<div class="muted" style="font-size:.8rem"><span class="spinner"></span> loading cards\u2026</div>';
   try {
     const r = await api("GET", "/api/memory/consolidation/jobs/" + encodeURIComponent(jobId) + "/preview?limit=3&chars=1400");
-    let html = '<div class="muted" style="font-size:.8rem;margin-bottom:8px">' +
+    // A plan whose sources are already gone was applied by an earlier build
+    // (before the applied marker existed) and is still listed. Say so instead
+    // of repeating "888 sources to delete" as if the deletion were pending.
+    let stale = "";
+    if (typeof r.sources_present === "number" && r.sources_present < (r.sources_total || 0)) {
+      stale = r.sources_present === 0
+        ? '<div class="muted" style="font-size:.8rem;margin-bottom:8px;color:#c66">All ' + (r.sources_total || 0) + " sources are already gone \u2014 this plan has been applied.</div>"
+        : '<div class="muted" style="font-size:.8rem;margin-bottom:8px;color:#c66">Only ' + r.sources_present + " of " + (r.sources_total || 0) + " sources still exist.</div>";
+    }
+    let html = stale + '<div class="muted" style="font-size:.8rem;margin-bottom:8px">' +
       memEsc(jobId) + " \u2014 " + r.cards + " cards, " + r.deletions + " sources to delete" +
       (r.model ? " \u00b7 " + memEsc(r.model) : "") + "</div>";
     (r.samples || []).forEach(function (c) {

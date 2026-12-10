@@ -8705,6 +8705,23 @@ def _load_proposal(job_id: str) -> dict[str, Any] | None:
     return doc if isinstance(doc, dict) else None
 
 
+def _job_count(value: Any) -> int:
+    """A job counter that is a LIST while running and a NUMBER once it finishes.
+
+    ``deletions`` starts life as the ids a plan would remove; ``complete()`` and
+    the persisted proposal read back off the PVC both replace it with its length.
+    Summarising that with ``len()`` alone raised ``TypeError`` on every finished
+    plan, so as soon as ONE plan completed the whole admin review queue -- and the
+    single-job poll -- answered HTTP 500 and no plan could be found or applied.
+    """
+    if isinstance(value, (list, tuple, set, frozenset, dict)):
+        return len(value)
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
 def _job_summary(job: dict[str, Any]) -> dict[str, Any]:
     """A compact job row — never the proposal, which is large and is applied by id."""
     result = job.get("result")
@@ -8717,15 +8734,30 @@ def _job_summary(job: dict[str, Any]) -> dict[str, Any]:
         "model": job.get("model"),
         "units_done": job.get("units_done"),
         "units_total": job.get("units_total"),
-        "additions": job.get("additions"),
-        "deletions": len(job.get("deletions") or []),
-        "errors": len(job.get("errors") or []),
+        "additions": _job_count(job.get("additions")),
+        "deletions": _job_count(job.get("deletions")),
+        "errors": _job_count(job.get("errors")),
         "current": job.get("current"),
         "updated_at": job.get("updated_at"),
         "created_at": job.get("created_at"),
         "completed_at": job.get("completed_at"),
         "stats": stats,
     }
+
+
+def _job_summaries(jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Summarise a whole queue, dropping (and logging) a row that cannot be read.
+
+    The queue is the only way an admin discovers a plan, so one malformed row
+    must not turn the list into a 500 for every plan behind it.
+    """
+    rows: list[dict[str, Any]] = []
+    for job in jobs:
+        try:
+            rows.append(_job_summary(job))
+        except Exception:
+            logger.warning("could not summarise consolidation job %r", job.get("job_id"), exc_info=True)
+    return rows
 
 
 def _memory_apply_context(records: list[dict]) -> tuple[list[str], dict[str, list[str]]]:
@@ -8768,6 +8800,44 @@ def _memory_apply_context(records: list[dict]) -> tuple[list[str], dict[str, lis
         for memory_id in members:
             groups[memory_id] = members
     return protected, groups
+
+
+def _already_applied_state(
+    records: list[dict],
+    proposal: dict[str, Any],
+    deletions: list[str],
+    expected_cards: int,
+) -> dict[str, Any] | None:
+    """Evidence that this plan is ALREADY in the store, or None.
+
+    The review queue lists proposals from the PVC.  A plan applied before the
+    ``applied_at`` marker existed (or by a build that did not write it) has no
+    marker, so the queue offers Apply again — and the page still says "888
+    sources to delete" over ids an earlier apply already removed.  Clicking
+    Apply then embeds all 303 cards only to have every one rejected as a
+    near-duplicate, and reports a wall of errors for doing nothing.
+
+    The cards carry the ``pass_id`` they were written from, so "ALL the cards
+    this plan would write are already in the store AND none of the sources it
+    names still exist" is a plan that has already been applied.  Both halves are
+    required: fewer cards than the plan means a PARTIAL apply, which must go
+    through the normal path so the missing cards still get written (the ones
+    already there are skipped as near-duplicates).
+    """
+    pass_id = str(proposal.get("pass_id") or "")
+    if not pass_id:
+        return None
+    cards_present = 0
+    for record in records or []:
+        meta = record.get("metadata") if isinstance(record.get("metadata"), dict) else record
+        if str(meta.get("pass_id") or record.get("pass_id") or "") == pass_id:
+            cards_present += 1
+    if cards_present < max(1, int(expected_cards)):
+        return None
+    existing = {str(record.get("memory_id") or "") for record in records or []}
+    if any(memory_id in existing for memory_id in deletions):
+        return None
+    return {"pass_id": pass_id, "cards_present": cards_present, "sources_present": 0}
 
 
 def _memory_chat_callable() -> tuple[Any, str]:
@@ -9063,8 +9133,8 @@ async def api_memory_job(job_id: str) -> dict[str, Any]:
         "model": job.get("model"),
         "units_done": job.get("units_done"),
         "units_total": job.get("units_total"),
-        "additions": job.get("additions"),
-        "deletions": len(job.get("deletions") or []),
+        "additions": _job_count(job.get("additions")),
+        "deletions": _job_count(job.get("deletions")),
         "errors": job.get("errors") or [],
         "current": job.get("current"),
         "updated_at": job.get("updated_at"),
@@ -9091,7 +9161,10 @@ async def api_memory_consolidation_jobs() -> dict[str, Any]:
     except Exception:
         jobs = []
     mine = [job for job in jobs if is_admin or str(job.get("owner") or "") == label]
-    return {"jobs": [_job_summary(job) for job in mine], "identity": label}
+    rows = _job_summaries(mine)
+    # Reported, not swallowed: a plan that cannot be summarised is invisible to
+    # the admin, and "no plans" would then be a lie.
+    return {"jobs": rows, "identity": label, "unreadable": len(mine) - len(rows)}
 
 
 @app.get("/api/admin/memory/consolidation/jobs")
@@ -9107,7 +9180,8 @@ async def api_admin_memory_consolidation_jobs() -> dict[str, Any]:
         jobs = _memory_jobs.list_jobs()
     except Exception:
         jobs = []
-    return {"jobs": [_job_summary(job) for job in jobs]}
+    rows = _job_summaries(jobs)
+    return {"jobs": rows, "unreadable": len(jobs) - len(rows)}
 
 
 @app.post("/api/admin/memory/consolidation/reset")
@@ -9164,10 +9238,28 @@ async def api_memory_job_preview(job_id: str, limit: int = 3, chars: int = 1200)
                 "text": text[:size],
             }
         )
+    # How many of the sources this plan names still EXIST.  The proposal is a
+    # snapshot: a plan applied days ago (or by a build that predates the
+    # applied_at marker) is still listed, and "888 sources to delete" reads as a
+    # live threat when they are already gone.  None = the probe failed (unknown,
+    # not "none").
+    deletions = [str(memory_id) for memory_id in (proposal.get("deletions") or []) if str(memory_id)]
+    sources_present: int | None = None
+    dataset = str(proposal.get("dataset") or job.get("dataset") or "")
+    if deletions and dataset:
+        try:
+            dm = await get_manager_async()
+            loop = asyncio.get_running_loop()
+            found = await loop.run_in_executor(sync_pool, dm.existing_document_ids, dataset, deletions)
+            sources_present = None if found is None else len(found)
+        except Exception:
+            logger.debug("could not probe consolidation sources", exc_info=True)
     return {
         "job_id": job_id,
         "cards": len(additions),
-        "deletions": len(proposal.get("deletions") or []),
+        "deletions": len(deletions),
+        "sources_total": len(deletions),
+        "sources_present": sources_present,
         "model": proposal.get("model") or job.get("model"),
         "samples": samples,
     }
@@ -9251,13 +9343,51 @@ async def api_memory_consolidation_apply(body: dict[str, Any] = Body(...)) -> di
         except Exception as exc:
             raise HTTPException(503, f"Could not re-read the memory store to verify protections: {exc}")
         protected_ids, chunk_groups = _memory_apply_context(records)
+        deletions = [
+            str(memory_id)
+            for memory_id in (job.get("deletions") or persisted.get("deletions") or [])
+            if str(memory_id)
+        ]
+        # Close out a plan an earlier apply already finished.  Without this the
+        # queue keeps offering it (the applied_at marker did not exist when it
+        # ran) and every Apply re-embeds cards that are already in the store.
+        already = _already_applied_state(records, proposal, deletions, len(additions))
+        if already:
+            _mark_proposal_applied(
+                job_id,
+                {"added": 0, "deleted": 0, "already_applied": True, "at": time.time()},
+            )
+            _memory_jobs.set_status(job_id, "applied")
+            logger.info(
+                "memory consolidation %s: already applied (pass %s, %d cards in store, 0/%d sources left)",
+                job_id,
+                already["pass_id"],
+                already["cards_present"],
+                len(deletions),
+            )
+            return {
+                "applied": False,
+                "already_applied": True,
+                "dataset": dataset,
+                "pass_id": already["pass_id"],
+                "cards_present": already["cards_present"],
+                "sources_present": 0,
+                "sources_total": len(deletions),
+                "added_ids": [],
+                "deleted": 0,
+                "not_found": deletions,
+                "errors": [],
+                "rejected_additions": [],
+                "skipped_uncovered": [],
+                "skipped_partial_split": [],
+            }
         result = await loop.run_in_executor(
             sync_pool,
             lambda: apply_synthesis(
                 dm,
                 dataset,
                 additions=additions,
-                deletions=list(job.get("deletions") or persisted.get("deletions") or []),
+                deletions=deletions,
                 dry_run=False,
                 protected_ids=protected_ids,
                 chunk_groups=chunk_groups,

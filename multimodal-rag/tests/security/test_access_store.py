@@ -292,6 +292,7 @@ def test_mcp_saved_selection_satisfies_unlock_check(monkeypatch):
     token = cr.set_current_identity(ident)
     mcp._unlocked.clear()
     try:
+        # nosemgrep: AEGIS-LLM-010 — stub password in a unit test of the unlock fallback
         acc.select_dataset(ident, "protected-ds", password="saved-pw")
         # The MCP unlock-cache read falls through to the saved selection.
         assert mcp._is_unlocked("protected-ds") == "saved-pw"

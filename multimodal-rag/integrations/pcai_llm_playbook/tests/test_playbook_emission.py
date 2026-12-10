@@ -512,9 +512,10 @@ def test_apply_makes_every_edit_and_is_idempotent(tmp_path: Path) -> None:
     assert (
         "    verdict_out: list[str] | None = None,\n"
         "    trace_messages: list[dict[str, Any]] | None = None,\n"
+        '    request_id: str = "",\n'
         ") -> tuple[bool, str]:" in memory_write
     )
-    assert "trace_messages=trace_messages,\n    )" in memory_write
+    assert "trace_messages=trace_messages,\n        request_id=request_id,\n    )" in memory_write
     assert "emission_eligible(trace_messages)" in memory_write
     assert "outcome, outcome_source = infer_outcome(trace_messages)" in memory_write
 
@@ -1026,3 +1027,99 @@ def test_first_valid_section_wins_when_two_are_valid() -> None:
     stripped = pb.strip_playbook_section(doc)
     assert stripped.count("## Playbook") == 0
     assert "audit the shared lint config" not in stripped
+
+
+# -- READ half: the preamble carries the scoring handle (memory_id) ----------
+#
+# record_playbook_outcome takes a memory_id, and nothing else identifies a
+# playbook. While the rendered block carried no id, an agent that decided to
+# apply a procedure had to spend a second recall call just to learn what to
+# score - the read and write halves of the loop could not meet in one turn.
+
+_PB_ID = "0f7d3c1a-1111-4222-8333-444455556666"
+
+
+def _recall_envelope(**overrides: Any) -> str:
+    """One recall_playbooks result envelope (the store shape) as text."""
+    row: dict[str, Any] = {
+        "memory_id": _PB_ID,
+        "task_signature": "recover a stuck pod finalizer",
+        "applies_when": ["deletionTimestamp set"],
+        "steps": ["check finalizers", "clear the stuck finalizer"],
+        "failure_modes": ["assumed RBAC"],
+        "success_count": 0,
+        "fail_count": 0,
+    }
+    row.update(overrides)
+    return json.dumps({"records": [row]})
+
+
+def test_parse_recall_records_carries_memory_id() -> None:
+    records = pb.parse_recall_records(_recall_envelope())
+    assert records[0]["memory_id"] == _PB_ID
+
+
+def test_render_block_puts_the_scoring_handle_on_the_task_line() -> None:
+    block = pb.render_playbook_block(pb.parse_recall_records(_recall_envelope()))
+    assert "| id: " + _PB_ID in block
+    task_line = block.splitlines()[2]
+    assert task_line.startswith("- TASK: ")
+    assert task_line.endswith("[unproven] | id: " + _PB_ID)
+
+
+def test_render_block_omits_a_missing_id_without_a_dangling_suffix() -> None:
+    block = pb.render_playbook_block(pb.parse_recall_records(_recall_envelope(memory_id="")))
+    assert "id:" not in block
+
+
+def test_render_block_keeps_the_id_on_a_withheld_stale_line() -> None:
+    now = datetime.fromisoformat("2026-01-11T00:00:00+00:00").timestamp()
+    raw = _recall_envelope(memory_ts="2026-01-01T00:00:00+00:00")
+    records = pb.parse_recall_records(raw, stale_after_days=1, now=now)
+    block = pb.render_playbook_block(records)
+    assert "[stale]" in block
+    assert "| id: " + _PB_ID in block
+    # the withheld line still carries no steps
+    assert "check finalizers" not in block
+
+
+def test_id_label_is_bounded_and_blank_safe() -> None:
+    assert pb._id_label({}) == ""
+    assert pb._id_label({"memory_id": "   "}) == ""
+    long_id = "x" * (pb.MEMORY_ID_MAX_CHARS + 10)
+    assert pb._id_label({"memory_id": long_id}) == " | id: " + "x" * pb.MEMORY_ID_MAX_CHARS
+
+
+def test_edit_4_recognises_the_inline_prompt_append() -> None:
+    """The live gateway appends PLAYBOOK_PROMPT INLINE; that must read as applied.
+
+    2026-12-02: PCAI_LLM's distiller carries
+    `"...every one seen." + PLAYBOOK_PROMPT` on ONE line. The own-line marker
+    cannot see it and the tail anchor no longer matches, so the patcher called a
+    correct tree "broken" and refused --apply - which blocks the release path.
+    """
+    text = (
+        "DISTILL_SYSTEM_PROMPT = (\n"
+        '    "- Preserve exact commands, paths, digests, error messages, and config values"\n'
+        '    " verbatim - but pick the few that carry recall value, not every one seen."'
+        " + PLAYBOOK_PROMPT\n"
+        ")\n"
+    )
+    edit, new_text = patcher._edit_prompt_append(text)
+    assert edit.status == "applied"
+    assert new_text == text
+
+
+def test_edit_4_still_appends_when_the_prompt_is_unpatched() -> None:
+    text = (
+        "DISTILL_SYSTEM_PROMPT = (\n"
+        '    "- Preserve exact commands, paths, digests, error messages, and config values"\n'
+        '    " verbatim - but pick the few that carry recall value, not every one seen."\n'
+        ")\n"
+    )
+    edit, new_text = patcher._edit_prompt_append(text)
+    # the planner promotes a pending edit with new_text to "update"; at the
+    # unit level the contract is the rewritten text, not the status label
+    assert edit.status == "pending"
+    assert new_text is not None and new_text != text
+    assert "    + PLAYBOOK_PROMPT\n)" in new_text

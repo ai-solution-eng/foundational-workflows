@@ -96,7 +96,7 @@ python3 eval/replay.py --eval eval/<your-domain>-eval.jsonl \
 # repeat AFTER promotions -> eval/report-after.txt, compare PASS rate.
 ```
 
-Each domain/deployment supplies its own eval set (the checks reference real tables). The harness accepts `--executor` (a shell command that runs the agent on a question) and judges with either `--judge-llm` or `--judge-manual`.
+Each domain/deployment supplies its own eval set (the checks reference real tables). The harness accepts `--executor` (an argument-vector command — split with `shlex` and run WITHOUT a shell, so metacharacters stay literal — that runs the agent on a question) and judges with either `--judge-llm` or `--judge-manual`.
 
 ## Staleness / decay
 

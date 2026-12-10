@@ -309,3 +309,28 @@ def test_a_legacy_nested_card_is_flattened_before_ingest() -> None:
     assert flat["text"].startswith("[MEMORY INDEX")
     assert flat["merged_from_ids"] == ["a"]
     assert "page_content" not in flat and "metadata" not in flat
+
+
+def test_card_target_is_per_part_not_per_project() -> None:
+    """A project split into parts must not multiply its card target.
+
+    The 2026-12-01 run planned 389 cards for 1,027 records because the
+    project-wide target was reused for EVERY part; splitting a project into 14
+    parts asked for 14x the cards, which is why the store only shrank 3.4x
+    instead of ~7x.
+    """
+    records = [_record(f"r{i}", "proj", body="x" * 4000) for i in range(6)]
+    plan = memory_synthesis.plan_synthesis(
+        memory_synthesis.build_index(records),
+        config={
+            "min_cluster_size": 2,
+            "max_cluster_chars": 10_000,
+            "records_per_card": 2,
+            "max_cards_per_cluster": 6,
+        },
+    )
+    # 6 records split into 3 parts of 2; each part asks ceil(2/2)=1 card.
+    # The old behaviour asked min(ceil(6/2)=3, part size 2) = 2 per part = 6.
+    assert len(plan["clusters"]) == 3
+    assert [cluster["target_cards"] for cluster in plan["clusters"]] == [1, 1, 1]
+    assert plan["stats"]["cards_planned"] == 3

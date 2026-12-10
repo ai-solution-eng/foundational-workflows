@@ -78,14 +78,19 @@ LATE_VECTOR_NAME = "late"
 
 # -- token-embedder configuration keys ---------------------------------------
 
+# nosemgrep: AEGIS-SAST-015 — env-var NAME, not a credential
 TOKEN_EMBEDDER_URL_ENV = "RAG_TOKEN_EMBEDDER_URL"  # env-var NAME (not a credential) # secret-scan:allow
+# nosemgrep: AEGIS-SAST-015 — env-var NAME, not a credential
 TOKEN_EMBEDDER_MODEL_ENV = "RAG_TOKEN_EMBEDDER_MODEL"
+# nosemgrep: AEGIS-SAST-015 — env-var NAME, not a credential
 TOKEN_EMBEDDER_API_KEY_ENV = "RAG_TOKEN_EMBEDDER_API_KEY"  # env-var NAME (not a credential) # secret-scan:allow
+# nosemgrep: AEGIS-SAST-015 — env-var NAME, not a credential
 TOKEN_EMBEDDER_TIMEOUT_ENV = "RAG_TOKEN_EMBEDDER_TIMEOUT_S"  # env-var NAME (not a credential) # secret-scan:allow
 
 # -- ingest-side size caps (audit 2026-11-20, P1-7) ---------------------------
 
 #: Env var capping TOKENS per stored document matrix.
+# nosemgrep: AEGIS-SAST-015 — env-var NAME, not a credential
 TOKEN_EMBEDDER_MAX_TOKENS_ENV = "RAG_LATE_MAX_TOKENS"  # env-var NAME (not a credential) # secret-scan:allow
 #: Env var capping the BYTES of one token-embedder HTTP response.
 TOKEN_EMBEDDER_RESPONSE_BYTES_ENV = (

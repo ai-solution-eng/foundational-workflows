@@ -13,9 +13,10 @@ so `--eval` points at your domain's held-out set. Two scoring modes:
   --judge-manual print each answer for a human to grade
 
 The "executor" that actually answers a question is provided by `--executor`,
-a shell command that receives the question on stdin and prints the agent's
-answer on stdout (e.g. a wrapper that calls the OWUI/SQL agent). Without an
-executor, only the questions are printed (dry planning mode).
+an argv-style command (shlex-split, run WITHOUT a shell) that receives the
+question on stdin and prints the agent's answer on stdout (e.g. a wrapper
+that calls the OWUI/SQL agent). Without an executor, only the questions are
+printed (dry planning mode).
 
 Usage:
   RAG_API_URL=... python3 replay.py \
@@ -31,6 +32,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -60,15 +62,35 @@ def load_eval(path: Path) -> list[dict[str, Any]]:
 
 
 def run_executor(executor: str, question: str, timeout: int = 120) -> str:
-    proc = subprocess.run(
-        executor,
-        shell=True,
-        input=question,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        check=False,
-    )
+    # argv list, no shell.  The question always travelled on stdin (never
+    # interpolated), so an argv-style command behaves exactly as before.  What
+    # changes is that shell-only syntax no longer works: metacharacters stay
+    # literal, and env prefixes / pipes / redirects become argv elements.
+    # A malformed string (unbalanced quote) makes shlex.split
+    # raise ValueError — report it like any other executor failure and let the
+    # eval loop keep scoring instead of dying on the first bad row.
+    try:
+        argv = shlex.split(executor)
+    except ValueError as exc:
+        return f"<executor error> unparsable executor ({exc})"
+    if not argv:
+        return "<executor error> empty executor command"
+    try:
+        proc = subprocess.run(
+            argv,
+            shell=False,
+            input=question,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except OSError as exc:
+        # With shell=True every exec failure (missing binary, not executable,
+        # ENOEXEC, a directory) surfaced as rc 126/127 and became an error
+        # string; OSError covers all of them, so one bad row still cannot
+        # crash the replay.
+        return f"<executor error> {exc}"
     if proc.returncode != 0:
         return f"<executor error> {proc.stderr[:200]}"
     return (proc.stdout or "").strip()
@@ -102,7 +124,7 @@ def judge_llm(url: str, model: str, api_key: str, q: dict, answer: str) -> str:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--eval", type=Path, default=Path(__file__).parent / "sql-eval.jsonl")
-    parser.add_argument("--executor", default="", help="shell command that runs the agent on a question")
+    parser.add_argument("--executor", default="", help="argv-style command (shlex-split, no shell) that runs the agent")
     parser.add_argument("--notes", default="", help="label for this run (e.g. 'before-seed')")
     parser.add_argument("--judge-llm", action="store_true")
     parser.add_argument("--judge-manual", action="store_true")

@@ -8,6 +8,7 @@ runs against a /tmp copy of the actual gateway tree.
 
 from __future__ import annotations
 
+import uuid
 from typing import Any
 
 
@@ -24,6 +25,8 @@ async def site_explicit_conversation(
     transcript: str,
 ) -> tuple[bool, str]:
     """Real site :760 (/v1/distill/conversations/{id}): conv is in scope."""
+    # mirrors the gateway: the per-turn id is a LOCAL, not a parameter
+    request_id = "distill-" + uuid.uuid4().hex[:12]  # noqa: F841 - consumed by the patched call site
     verdict: list[str] = []
     ok, detail = await sink.write_memory(
         None,
@@ -48,6 +51,8 @@ async def site_scheduled_conversation(
     transcript: str,
 ) -> tuple[bool, str]:
     """Real site :935 (scheduled conversations sweep): conv is in scope."""
+    # mirrors the gateway: the per-turn id is a LOCAL, not a parameter
+    request_id = "distill-" + uuid.uuid4().hex[:12]  # noqa: F841 - consumed by the patched call site
     verdict: list[str] = []
     ok, detail = await sink.write_memory(
         None,
@@ -71,6 +76,8 @@ async def site_scheduled_canonical(
     transcript: str,
 ) -> tuple[bool, str]:
     """Real site :1179 (canonical sweep): the row's messages are in scope."""
+    # mirrors the gateway: the per-turn id is a LOCAL, not a parameter
+    request_id = "distill-" + uuid.uuid4().hex[:12]  # noqa: F841 - consumed by the patched call site
     verdict: list[str] = []
     ok, detail = await sink.write_memory(
         None,
