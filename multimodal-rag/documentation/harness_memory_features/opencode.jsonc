@@ -2,7 +2,7 @@
   "$schema": "https://opencode.ai/config.json",
 
   // This is a TEMPLATE — copy to your project root (or load via
-  // OPENCODE_CONFIG=documentation/harness_memory_features/opencode.jsonc) before
+  // OPENCODE_CONFIG=harness_mods/opencode.jsonc) before
   // running opencode.
   // The agent memory policy is documentation/AGENTS.md — copy it into a global
   // AGENTS.md so every session loads it (no "instructions" field needed).

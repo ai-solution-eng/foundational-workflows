@@ -453,7 +453,7 @@ Two pieces, either alone or together:
 
 - **MCP tools.** One `rag` connection, bearer-authenticated (a Keycloak access token or a
   minted key); all tools exposed; no dataset or password in any header. Template:
-  [`harness_memory_features/opencode.jsonc`](harness_memory_features/opencode.jsonc). Set
+  [`harness_mods/opencode.jsonc`](../harness_mods/opencode.jsonc). Set
   `MM_RAG_BEARER_TOKEN` before launching. The legacy two-connection pattern
   (`rag-memory` + `rag-knowledge` with `X-Memory-Dataset`/`X-Dataset-Password`) still
   works, but on a key-unconfigured deployment the anonymous identity holds only the
@@ -462,15 +462,15 @@ Two pieces, either alone or together:
 - **Session logger plugin (optional).** Writes a structured `session_history` (prompts,
   responses, tool calls, file changes) about 45 s after a session goes quiet, and flushes on
   exit. Template:
-  [`harness_memory_features/opencode-memory/plugins/session-memory-logger.ts`](harness_memory_features/opencode-memory/plugins/session-memory-logger.ts);
+  [`harness_mods/opencode-memory/plugins/session-memory-logger.ts`](../harness_mods/opencode-memory/plugins/session-memory-logger.ts);
   it is a no-op until `RAG_MEMORY_DATASET` is exported, and it authenticates with the same
   bearer (`RAG_MEMORY_BEARER_TOKEN` overrides it). `memory-provenance.ts` attaches git and
   session provenance to every `add_memory`; `session-id.ts` gives the model a
   `session-id` tool. Install:
 
       mkdir -p ~/.config/opencode/plugins ~/.config/opencode/tools
-      cp documentation/harness_memory_features/opencode-memory/plugins/*.ts ~/.config/opencode/plugins/
-      cp documentation/harness_memory_features/opencode-memory/tools/*.ts  ~/.config/opencode/tools/
+      cp harness_mods/opencode-memory/plugins/*.ts ~/.config/opencode/plugins/
+      cp harness_mods/opencode-memory/tools/*.ts  ~/.config/opencode/tools/
 
   Plugins load at startup, so restart opencode. Keep them only in the global config: a copy
   in a project's `.opencode/` loads a second time in that repo (harmless — the server's
@@ -513,12 +513,12 @@ Full valve reference, media routing and the SQL-lessons loop:
   `RAG_MEMORY_DATASET`/`RAG_MEMORY_PASSWORD` in the DSH process env, or a ★ binding).
   Without provider+model every write falls back to the raw transcript.
 - **Session logger host plugin (optional):** the template at
-  `harness_memory_features/dsh-memory/plugins/session-memory-logger.ts` mirrors the opencode
+  `harness_mods/dsh-memory/plugins/session-memory-logger.ts` mirrors the opencode
   plugin — it reconstructs the session surface and writes `kind: session_history` after the
   session goes quiet. It is a host-plane plugin (it needs Node globals, which the dynamic
   sandbox blocks) and reads `RAG_MEMORY_DATASET`/`RAG_MEMORY_PASSWORD` from the DSH process
   env. Install and runtime notes:
-  [`harness_memory_features/dsh-memory/README.md`](harness_memory_features/dsh-memory/README.md).
+  [`harness_mods/dsh-memory/README.md`](../harness_mods/dsh-memory/README.md).
 
 ---
 
@@ -593,9 +593,9 @@ Two curation scripts ship in `scripts/`:
 | `src/multimodal_rag/api_server.py` | `/api/access/*` (self-mint, ★, selections), dataset create/select, short-term memory |
 | `src/multimodal_rag/templates/index.html` | the homepage memory panel and the one-click create flow |
 | `openwebui_extension/filter.py` | OWUI inlet (recall) + outlet (distil/store), per-user HMAC, auto-create |
-| `documentation/harness_memory_features/opencode-memory/` | opencode plugin and tool templates |
-| `documentation/harness_memory_features/opencode.jsonc` | opencode MCP config template |
-| `documentation/harness_memory_features/dsh-memory/` | DSH host-plugin template |
+| `harness_mods/opencode-memory/` | opencode plugin and tool templates |
+| `harness_mods/opencode.jsonc` | opencode MCP config template |
+| `harness_mods/dsh-memory/` | DSH host-plugin template |
 | `documentation/AGENTS.md` | the recall/write policy an agent should follow |
 | `integrations/pcai_llm_playbook/` | the gateway-side playbook contract, patcher and tests |
 | `scripts/dedupe-memories.py` | curation pass: same-session and cross-session duplicate detection (dry-run by default) |

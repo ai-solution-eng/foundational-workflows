@@ -164,7 +164,7 @@ The historical two-connection pattern existed to keep the memory **password** ou
 }
 ```
 
-The full template is at [`harness_memory_features/opencode.jsonc`](harness_memory_features/opencode.jsonc). The agent policy (when to recall / write) is in [`AGENTS.md`](AGENTS.md). See [MEMORY.md](MEMORY.md) § 2 for the one-time /access selection that replaces the env headers.
+The full template is at [`harness_mods/opencode.jsonc`](../harness_mods/opencode.jsonc). The agent policy (when to recall / write) is in [`AGENTS.md`](AGENTS.md). See [MEMORY.md](MEMORY.md) § 2 for the one-time /access selection that replaces the env headers.
 
 > **Legacy (key-unconfigured single-user) deployments** — or if you prefer explicit headers — the two-connection pattern still works byte-for-byte: `rag-memory` with `X-Memory-Dataset: {env:RAG_MEMORY_DATASET}` + `X-Dataset-Password: {env:RAG_MEMORY_PASSWORD}` headers, `rag-knowledge` with the bearer only, and the `tools:` disable-list splitting the namespaces (memory tools off on rag-knowledge, dataset tools off on rag-memory). In that keyless mode the anonymous identity's ONLY grant is the `MEMORY_DATASET` env dataset, so the pattern works only where that dataset is the granted one — an `X-Memory-Dataset` header naming any other dataset is refused by the ACL gate (use a per-user key or OIDC for anything else). Keep `Authorization` OUT of rag-memory's env headers in that mode only if the deployment has no keys configured; with keys/OIDC configured the memory connection ALSO needs the bearer (an unauthenticated write 401s — D20 fail-closed).
 >

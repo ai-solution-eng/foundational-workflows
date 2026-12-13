@@ -165,7 +165,7 @@ Everything here is either a Secret you create or a cluster object that must alre
 | [documentation/DEVELOPMENT_NOTES.md](documentation/DEVELOPMENT_NOTES.md) | Model validation, pipeline debugging, why a design was chosen. |
 | [documentation/CHANGELOG.md](documentation/CHANGELOG.md) | What shipped when, and which decision ruled it? |
 | [documentation/Audits/AUDIT-2026-11-10.md](documentation/Audits/AUDIT-2026-11-10.md) | What did the last audit find? (history, not current truth) |
-| [documentation/harness_memory_features/](documentation/harness_memory_features/) | What client-side memory glue ships (opencode plugins + MCP config, DSH host plugin)? |
+| [harness_mods/](harness_mods/) | What client-side memory glue ships (opencode plugins + MCP config, DSH host plugin)? |
 | [helm/ROTATION.md](helm/ROTATION.md) | How do I rotate a key without breaking signed media URLs? |
 | [helm/local/README.md](helm/local/README.md) | Where do real site values live, and what must never be committed? |
 | [helm/values-examples/README.md](helm/values-examples/README.md) | Which paste-ready profile do I start from? |

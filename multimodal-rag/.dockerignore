@@ -13,6 +13,7 @@ src/multimodal_rag/utils/pcai_models.py
 **/__pycache__
 tests
 documentation
+harness_mods
 helm*/local
 uploads_for_test_dataset
 qdrant_storage

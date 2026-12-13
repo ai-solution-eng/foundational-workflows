@@ -1,13 +1,13 @@
 # DeepSeek Harness (DSH) × Multimodal RAG Memory
 
 How DSH sessions reach the Multimodal RAG long-term store. The store itself — what a memory
-is, what the server guarantees, and the preferred writer — is in [MEMORY.md](../../MEMORY.md).
+is, what the server guarantees, and the preferred writer — is in [MEMORY.md](../../documentation/MEMORY.md).
 
 ## 1. Sessions that go through the gateway need nothing here
 
 A DSH session that talks to the PCAI LLM gateway feeds the gateway's canonical conversation
 store, and the gateway's session distiller captures, summarises and writes it with the
-caller's own RAG key ([MEMORY.md](../../MEMORY.md) § 2). Nothing is installed in DSH.
+caller's own RAG key ([MEMORY.md](../../documentation/MEMORY.md) § 2). Nothing is installed in DSH.
 
 The one client-side piece is the `mm-rag` MCP server in the agent's tool set, for on-demand
 recall (`search_memory`, `recall_playbooks`) — an MCP client row, not a memory writer.
@@ -66,5 +66,5 @@ per `session_id` + `kind`), a near-duplicate at cosine ≥ 0.995 is skipped, and
 stamped `source: dsh:memory`, distinguishing it from `gateway:distiller`, `opencode:memory`
 or `openwebui:memory`.
 
-The recall/write policy an agent should follow is in [AGENTS.md](../../AGENTS.md); the
+The recall/write policy an agent should follow is in [AGENTS.md](../../documentation/AGENTS.md); the
 opencode equivalent of this page is [`../opencode-memory/`](../opencode-memory/).
