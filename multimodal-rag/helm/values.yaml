@@ -42,7 +42,7 @@ replicaCount: 1
 
 image:
   repository: ghcr.io/ai-solution-eng/multimodal-rag-mcp
-  tag: v6.7.0
+  tag: v7.1.0
   pullPolicy: IfNotPresent
   # Optional content pin (P3-7, 2026-11-10 audit): when set, EVERY workload
   # (API, MCP sidecar, embed-batcher, all cron jobs) renders
@@ -325,6 +325,13 @@ security:
   # Rendered as env RAG_MEMORY_DEFAULT when set, but NOT read by the resolver
   # today — the real fallback is MEMORY_DATASET. Kept for compatibility.
   memoryDefault: ''
+  # Shared playbooks (team procedural memory, env RAG_PLAYBOOKS_ENABLED): ON.
+  # New playbook writes go to the playbook dataset when one resolves, and
+  # recall_playbooks merges personal + shared records. false = personal only.
+  playbooksEnabled: true
+  # Deployment-wide default shared playbook dataset (env RAG_PLAYBOOK_DEFAULT),
+  # e.g. team-playbooks; callers with no personal binding use it. Empty = none.
+  playbookDefault: ''
   # Gate /metrics behind an API key: true = every scrape presents one of the
   # deployment's keys; false = public in-cluster exposition.
   # P3 (2026-11-20 audit): /metrics is app-key-EXEMPT server-side and the

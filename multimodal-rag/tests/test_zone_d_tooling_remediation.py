@@ -561,10 +561,53 @@ def test_deployment_flow_dot_lists_the_current_mcp_surface() -> None:
     assert len(mcp_lines) == 1
     label = mcp_lines[0]
 
-    assert "25 tools" in label, f"stale tool count in the diagram: {label}"
+    # Derive the count from the server source (both @mcp.tool and @mcp.tool()
+    # spellings) so adding a tool needs one edit in the diagram, not a test bump.
+    tree = ast.parse((REPO_ROOT / "src" / "multimodal_rag" / "mcp_server.py").read_text(encoding="utf-8"))
+    tool_count = sum(
+        1
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and any(
+            getattr(dec, "attr", None) == "tool" or getattr(getattr(dec, "func", None), "attr", None) == "tool"
+            for dec in node.decorator_list
+        )
+    )
+    assert tool_count >= 26, f"expected the shared-playbook tool too, counted {tool_count}"
+    assert f"{tool_count} tools" in label, f"stale tool count in the diagram ({tool_count}): {label}"
     assert "inspect_media" in label
     assert "9 tools" not in label
     assert "describe_media" not in label and "transcribe_audio" not in label
+
+
+def test_readme_rest_route_count_matches_api_server() -> None:
+    """Review 2026-12-17 (P1-1): README advertised "57 REST routes", a count no
+    convention produced. Derive both numbers from the FastAPI decorators and pin
+    the README wording to them (same idea as the 26-tool pin above)."""
+    source = (REPO_ROOT / "src" / "multimodal_rag" / "api_server.py").read_text(encoding="utf-8")
+    verbs = {"get", "post", "put", "delete", "patch", "head", "options"}
+    routes: list[tuple[str, str]] = []
+    for node in ast.walk(ast.parse(source)):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        for dec in node.decorator_list:
+            if (
+                isinstance(dec, ast.Call)
+                and isinstance(dec.func, ast.Attribute)
+                and dec.func.attr in verbs
+                and isinstance(dec.func.value, ast.Name)
+                and dec.func.value.id == "app"
+                and dec.args
+                and isinstance(dec.args[0], ast.Constant)
+            ):
+                routes.append((dec.func.attr, str(dec.args[0].value)))
+    method_routes = len(routes)
+    unique_paths = len({path for _, path in routes})
+    readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    expected_overview = f"{method_routes} method-routes over {unique_paths} paths"
+    expected_bullet = f"{method_routes} REST routes ({unique_paths} paths)"
+    assert expected_overview in readme, f"README route count is stale — api_server.py has {expected_overview}"
+    assert expected_bullet in readme, f"README route count is stale — api_server.py has {expected_bullet}"
 
 
 # ===========================================================================

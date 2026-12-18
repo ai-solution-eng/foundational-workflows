@@ -3,6 +3,208 @@
 All notable changes to this project are tracked here. Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 
+## [Unreleased] — 2026-12-18 — Playbook ranking, same-session supersession, near-duplicate recall collapse (7.2.0 follow-up)
+
+### Changed
+
+- **Playbook utility weights evidence less against relevance** (`src/multimodal_rag/playbook.py`):
+  `utility = relevance × (0.6 + 0.4 × confidence)` (was `0.5 + 0.5`). Equal-relevance ordering is
+  unchanged (proven > unproven > failed); the 1/0 boost over an unproven record falls from 1.206×
+  to 1.138×, so a strongly relevant untried playbook (0.80 → utility 0.480) now outranks a
+  moderately relevant 1/0 record (0.67 → 0.457; live brand-surface .659/1-0 vs canon-dsh
+  .766/0-0). `score` (smoothed rate) and Wilson `confidence` are unchanged; tests updated.
+
+### Added
+
+- **Same-session gateway supersession** (`src/multimodal_rag/mcp_server.py`, `add_memory`): a
+  gateway-produced playbook (`metadata.source == "gateway:distiller"` or `prompt_version`
+  starting `dsh-`) carrying a real session id (`session_id`, falling back to `evidence_thread`;
+  `-`/absent opts out) now supersedes the existing gateway playbooks of that session in the
+  target dataset — even when the signature and/or steps were reworded — instead of leaving two
+  near-duplicate records from one session (live: d676b6a3 duplicated f6bc87cb; 94384ae2
+  duplicated 8067493c). Counters merge with `max()`; `evidence_inherited` is stamped when a
+  prior had trials and `inherited_text_changed` when a prior's signature/steps differ. Journal,
+  snapshot and compensating-restore discipline match the key+steps rule. Curation/manual
+  records are untouched.
+- **Near-duplicate recall collapse** (`src/multimodal_rag/playbook.py`, `mcp_server.recall_playbooks`):
+  after ranking (matched or fallback path) and before the `k` slice, records are union-find
+  clustered by content-token Jaccard on `task_signature` + `applies_when`; clusters at or above
+  `RAG_PLAYBOOK_NEARDUP_JACCARD` (default **0.30**; `0` disables) keep only their best-ranked
+  member, dropping the others from the response while leaving them stored. Live calibration:
+  wave variants score .33–.47 Jaccard vs .21–.28 for the canonical, while the highest distinct
+  pair in the 138-store is .23, so .30 targets the wave and pairs at or below .25 are never
+  collapsed at the default. A deliberate same-signature conflict (same `playbook_key`, different
+  steps) is exempt and both variants stay; same-key/same-steps copies (chunks) collapse. The
+  additive `collapsed_variants` response field counts the dropped variants and the `note` gains
+  `; N near-duplicate variant(s) collapsed to the best-ranked member`; conflicts are computed on
+  the returned records.
+- **Tests** — `tests/test_playbook_recall_relevance.py` (7.2.0 live-case ranking + 1.138× boost,
+  `content_jaccard`/`collapse_near_duplicates` thresholds and conflict exemption, matched/fallback
+  recall collapse, `.25` boundary, `RAG_PLAYBOOK_NEARDUP_JACCARD=0` disable, env knobs) and
+  `tests/test_shared_playbooks.py` (same-session supersession with evidence inheritance and
+  text-change markers, same-procedure re-emit, manual/curation and `-` session skips,
+  `evidence_thread` fallback, `dsh-` prompt_version OR rule).
+
+
+## [Unreleased] — 2026-12-17 — Backup de-duplication (content hash, manifest, keep-first)
+
+### Added
+
+- **`src/multimodal_rag/backup_manifest.py`** — canonical content hash v1 and the per-dataset backup
+  manifest. The digest is the LOGICAL content of an export: `meta.json` and each
+  `documents.jsonl` record are JSON-canonicalized (key order, whitespace and document line order
+  do not matter), every other regular member is hashed as `(name, size, sha256)`, and the sorted
+  list is hashed; gzip headers and tar mtime/uid/gid are ignored. Two weekly exports of unchanged
+  data hash identically, and the digest is retroactive (no per-archive sidecar). The manifest
+  (`<dataset>/.backup-manifest.json`) records `version`, `hash`, `dataset`, `updated`, `latest`
+  and `objects` (key → digest/size); non-`.tar.gz` objects are ignored.
+- **Skip-identical backups in all three chart CronJobs** (`templates/backup-cronjob.yaml`). After
+  exporting, the job reads `manifest.latest.content_sha256` (one tiny GET; fallback: the newest
+  object's `content-sha256` S3 Metadata; neither → baseline) and, on a match, skips the upload
+  and logs `[backup] SKIP-IDENTICAL <dataset> ...`, counting the dataset unchanged. On a change
+  it uploads with S3 Metadata `content-sha256` and rewrites the manifest. The done line reports
+  `exported / unchanged / skipped (protected) / failed`; any failure still exits 1. Retention
+  (`retentionDays` > 0) now prunes only `.tar.gz` objects older than the cutoff and never the
+  newest `.tar.gz` per dataset and never the manifest — so a long unchanged run cannot age out a
+  dataset's only backup — and non-`.tar.gz` objects are never touched.
+- **`scripts/dedupe_backups.py`** — retroactive clean-up for archives already in the bucket: lists
+  every `.tar.gz`, streams each and computes the same canonical hash, then plans **keep-first**
+  deletion of consecutive identical runs (non-adjacent repeats stay; a dataset's only object is
+  never deleted; manifests are ensured for every cleanly-processed dataset — written when
+  missing or changed — and never deleted; a hashing error or a failed duplicate delete skips
+  that dataset's manifest write). **Dry-run by
+  default** (per-dataset table on stderr + plan JSON on stdout or `--plan-out FILE`, changes
+  nothing); `--apply` deletes the planned duplicates and writes the manifests. Flags: `--bucket`
+  (default `rag-mcp-backups`), `--prefix`, `--endpoint-url`, `--insecure-tls`, `--region`,
+  `--limit N`, `--access-key` / `--secret-key` (or `S3_ACCESS_KEY_ID` / `S3_SECRET_ACCESS_KEY`;
+  never printed). Exit 0 on a clean run, 1 when a list/hash/delete/manifest write failed.
+- **Tests** — `tests/full_pipeline/test_backup_dedupe.py` (hash stability across gzip/tar
+  metadata and JSON key order/line order, manifest round-trip, skip-identical, retention
+  newest-protection, script dry-run/apply against a stub S3) plus the Chart render checks.
+
+### Changed
+
+- **Documentation** — `DEPLOYMENT.md` § 3.8 documents the content-hash dedupe, the manifest,
+  retention protection and `scripts/dedupe_backups.py`.
+
+### Notes
+
+- **Live clean-up applied and verified (2026-12-17: 20 datasets, 55 objects / 15,485,179,270 B).**
+  `scripts/dedupe_backups.py --apply` re-hashed all 55 archives from the bucket (0 errors; the
+  16m20s dry run had reconciled 0-mismatch with the independent `backup-analysis` plan on all
+  55 objects and all 20 manifests), deleted the **23 consecutive duplicate archives**, and
+  wrote the **20 per-dataset manifests** — **32 kept / 23 deleted / 9,614,050,872 bytes
+  (8.95 GiB, 62.1%) reclaimed**. The bucket now holds **52 objects: 32 `.tar.gz` (5,871,128,398
+  B) + 20 `.backup-manifest.json`** (no `_seed/` leftovers); nothing else was touched. The three
+  `HPE_Aruba_Networking_Central` archives hashed identically (`fb58ee3d…77b4`, docs=6636,
+  files=9854; only `documents.jsonl` JSON key order differs — the earlier ~9–46 KB size deltas
+  were gzip-header/key-order noise), so `20261129` is kept as `manifest.latest` and the only
+  remaining copy; `LLM-papers` and `andrew-personal-dataset` keep `20261129` + `20261206`
+  (`manifest.latest` = `20261206`). Keep-first keeps the oldest of an identical run, which for
+  an unchanged dataset is its newest (and only) surviving object — retention protects it.
+
+## [Unreleased] — 2026-12-17 — Shared playbooks (team-wide procedural memory)
+
+### Added
+
+- **A second per-identity binding: the playbook dataset.** Long-term memory keeps one personal ★
+  dataset, but playbooks can now live in a team-shared store. `add_memory` routes
+  `metadata.kind == "playbook"` to the resolved playbook dataset (explicit playbook binding →
+  `RAG_PLAYBOOK_DEFAULT` → none, falling back to the personal memory dataset) and every other
+  kind through the unchanged personal chain. `recall_playbooks` reads BOTH scopes (up to 500
+  points each), annotates every record with `scope` (`personal` | `shared`) and `dataset`,
+  dedupes identical procedures across scopes preferring the shared copy, keeps distinct
+  variants (conflicts) and ranks/conflict-checks the merged set; the response adds
+  `playbook_dataset` and `scopes` (plus `warnings` when a resolved scope is missing/locked and
+  the other still answered). Binding your own memory dataset is the opt-out from sharing.
+  Fail-soft: a missing or unreadable deployment default leaves playbooks personal.
+- **`set_playbook_dataset(dataset_name=None)`** — MCP tool mirroring `set_memory_dataset`: bind
+  or clear (no argument) the key's explicit shared-playbook dataset. Per-user keys only;
+  setting a name requires accessible + writable EXCEPT the deployment default
+  (`RAG_PLAYBOOK_DEFAULT`), bindable by any caller who can read it; clearing returns the caller
+  to the deployment default (both are refused while `RAG_PLAYBOOKS_ENABLED` is off). 26 MCP
+  tools now (`documentation/MCP.md` § 2 regenerated; the diagram and tool-count test derive the
+  number from the server source).
+- **Access endpoints for the binding.** `GET /api/access/selections` adds `playbooks_enabled`,
+  `playbook_default`, `playbook_dataset` (stored explicit binding) and `playbook_effective`
+  (resolved effective dataset, or null) — reported even when the access store is off. New
+  `POST /api/access/playbook-dataset {"dataset": name}` binds (omit the field / `{}` / `""` /
+  `null` clears) under the same per-user-key guard as the memory binding; `SelectionDenied` →
+  409; 200 returns `{status, message, playbook_dataset, playbook_effective}`.
+- **`/access` page: 📘 shared-playbook binding.** Mirrors the ★: per-row control (active 📘 /
+  inactive ▷), a status line naming the effective dataset / deployment default, and a **Use
+  deployment default** button that clears the explicit binding. The control is hidden when the
+  feature is off or the access store is off (the status line stays as a read-only note when
+  the store is off); state comes only from `/api/access/selections`, never whoami.
+- **Chart knobs (all three charts).** `security.playbooksEnabled: true` →
+  `RAG_PLAYBOOKS_ENABLED` (rendered unconditionally as `"true"`/`"false"`, so an opt-out is
+  explicit and the code default stays on) and `security.playbookDefault: ''` →
+  `RAG_PLAYBOOK_DEFAULT` (rendered only when non-empty, like `memoryDefault`). G2 live values
+  set `playbookDefault: 'team-playbooks'`; every tracked example values file documents both
+  keys at their defaults (hosted-trial examples leave the default empty).
+- **Scoring for a team store.** `record_playbook_outcome` finds the `memory_id` in whichever
+  scope owns it (shared first) and writes the counter there; the response adds `scope` and
+  `dataset`, and the patch records `last_scored_by`. A narrow score/emit allowance lets any
+  caller who can READ the deployment default playbook dataset emit/score there (custom
+  playbook datasets need normal write access; deletion still needs rw/admin). Counter updates
+  hold an in-process lock plus a cross-process `fcntl` lock on a lock file under the dataset
+  dir, so multi-replica scoring loses no increments.
+- **`list_memories(scope="playbooks")`** lists the resolved playbook dataset (playbooks only,
+  no session histories); the default `scope="memory"` is unchanged. `delete_memory` locates
+  each id across personal + playbook scopes (shared first) and requires the normal write gate
+  on the owner. `memory_status` adds `playbooks_enabled` and the effective `playbook_dataset`.
+  `forget_session` and `consolidate_memories` stay personal-memory only.
+- **Team store `team-playbooks`** — created public and seeded (2026-12-17) with **130 curated
+  playbooks** from 348 team-memory playbooks across 5 contributors (218 dropped or merged;
+  outcome success 94 / abandoned 36; seed sha256 `010726ce…`), imported via
+  `POST /api/admin/datasets/import` in text-replay mode — not the per-document endpoint — with
+  counters preserved and `seed` provenance in the dataset meta; a copy, so personal stores are
+  untouched. G2 live values point `security.playbookDefault` at it; a deployment without the
+  dataset fails soft to personal-only.
+
+### Changed
+
+- **Playbook write metadata is server-owned end to end.** `add_memory` strips the playbook
+  lifecycle/counter fields (`success_count`, `fail_count`, `last_validated`, `last_outcome`,
+  `last_note`, `steps_fingerprint`, `last_scored_by`, `author_identity`) from client metadata
+  and stamps `author_identity` itself; a caller cannot mint a "proven" playbook or forge its
+  author/scorer.
+- **Gateway playbook emission quality (upstream PCAI_LLM, prompt `dsh-2026-12-17`).** The
+  distiller prompt now asks for a portable, reusable task class (no personal/host/session
+  identifiers, no secrets) and a deterministic quality gate (`playbook_quality_errors`) omits
+  weak/placeholder/one-off/credential-bearing procedures on the emission path while still
+  writing the summary. Calibration over the 348 existing team playbooks: 339 pass; the 9
+  failures are personal home paths (`/home/<user>/…`) — shared-seed curation should make paths
+  repo-relative or `~`. The `integrations/pcai_llm_playbook/` contract copy was resynced and is
+  byte-identical to the gateway's `src/pcai_llm/core/playbook.py`; `apply_playbook_patch.py`
+  upgrades both the stock `dsh-2026-10-09` gateway and a previous overlay bump
+  (`dsh-2026-11-10`) to `dsh-2026-12-17` (unknown versions report broken, no silent overwrite).
+- **Accuracy fixes from the 2026-12-17 factual review.** README's REST route count (was
+  "57 routes", a number no counting convention produced) is now the real
+  `79 method-routes over 70 paths`, pinned by a source-derived test in
+  `tests/test_zone_d_tooling_remediation.py` alongside the 26-tool pin; the D26 note in
+  `MCP.md` now carries the shared-playbook exception; and the fail-soft wording is qualified
+  everywhere (a missing or not-readable default falls soft to personal; an accessible but
+  password-locked default errors on playbook writes and is skipped with a warning on recall
+  when another scope resolves).
+  `tests/full_pipeline/test_access_store_render.py` now pins the two playbook envs on all
+  three charts (`RAG_PLAYBOOKS_ENABLED` always rendered — explicit `"false"` on opt-out;
+  `RAG_PLAYBOOK_DEFAULT` only when set).
+- **Documentation** — `MEMORY.md` gains § 3.7 (shared playbooks: configuration, resolution,
+  scoring permission, seeding and limitations); `MCP.md`, `API.md`, `AGENTS.md`, `FEATURES.md`,
+  `DEPLOYMENT.md` § 3.6, `CONFIGURATION.md`, `README.md` and `images/deployment_flow.dot`
+  updated for the new binding, endpoints and 26-tool surface.
+### Fixed
+
+- **Inherited evidence is visible on recall (review P1-2).** When supersession carries counters
+  from a prior record, the store stamps `evidence_inherited` (and `inherited_text_changed` when
+  the procedure prose was rewritten); `record_from_payload` now propagates both markers and
+  `format_recall` adds `evidence inherited from a superseded record (text changed)` to the
+  facts line and the gateway's injected TASK line shows `[inherited evidence]` /
+  `[inherited evidence; text changed]` — so "proven" counts transferred onto rewritten prose
+  are not read as that procedure's own, closing the audit-trail gap the narrow score/emit
+  allowance exposed.
+
 ## [Unreleased] — 2026-11-30 — Dataset Restore in the management UI
 
 ### Added
@@ -71,7 +273,8 @@ Everything here is OPT-IN and default-off; no existing call path changes behavio
 - **"## Playbook" — a fifth, OPTIONAL distiller section** carrying a structured procedure (task
   signature, applies-when, steps, failure modes, outcome) as fenced JSON. Optional by design: making
   it required would raise DistillTruncatedError on every legitimately short document and re-run the
-  whole map-reduce. PROMPT_VERSION -> dsh-2026-11-10. The gateway half ships as an overlay
+  whole map-reduce. PROMPT_VERSION -> dsh-2026-11-10 (superseded 2026-12-17 by `dsh-2026-12-17` —
+  see the 2026-12-17 Shared playbooks entry). The gateway half ships as an overlay
   (integrations/pcai_llm_playbook/) because the PCAI-LLM checkout is read-only from this workspace;
   apply_playbook_patch.py is idempotent and was verified against the real gateway (103 tests before
   and after).

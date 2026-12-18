@@ -76,10 +76,12 @@ PLAYBOOK_TARGET_REL = "src/pcai_llm/core/playbook.py"
 BEGIN_MARK = "# --- pcai-llm-playbook overlay BEGIN (idempotent patch; integrations/pcai_llm_playbook) ---"
 END_MARK = "# --- pcai-llm-playbook overlay END ---"
 
-# Edit 2 - the version bump is pinned to the ONE known transition. A gateway
-# that has moved past dsh-2026-10-09 on its own reports "broken" here and a
-# human reconciles; the overlay never overwrites a version it does not know.
-PROMPT_VERSION_OLD_LINE = 'PROMPT_VERSION = "dsh-2026-10-09"' + "\n"
+# Edit 2 - the version bump. The stock gateway version and every PRIOR overlay
+# bump are known transitions and are upgraded to playbook.PROMPT_VERSION_BUMP;
+# a gateway that has moved anywhere else reports "broken" here and a human
+# reconciles - the overlay never overwrites a version it does not know.
+STOCK_PROMPT_VERSION = "dsh-2026-10-09"
+PREVIOUS_BUMP_VERSIONS: tuple[str, ...] = ("dsh-2026-11-10",)
 PROMPT_VERSION_COMMENT = "  # playbook overlay bump"
 
 # Edit 3 - the distiller import block, inserted right after the typing import.
@@ -123,6 +125,10 @@ PROMPT_APPEND_MARK_INLINE = '" + PLAYBOOK_PROMPT\n)'
 # build_add_memory_arguments. Imports are lazy (inside the function) on
 # purpose: no module-level import lands mid-file, and a deleted overlay
 # module degrades to stock write behaviour instead of breaking the import.
+# 2026-12-18: the block is kept byte-identical to the live gateway helper and
+# carries the summary project provenance (project_from_memory_index ->
+# metadata['project']); regenerate it from the live memory_write.py block
+# between the sentinels when the helper changes, or --check reports an update.
 MEMORY_WRITE_BLOCK = (
     BEGIN_MARK
     + "\n"
@@ -160,6 +166,19 @@ MEMORY_WRITE_BLOCK = (
     + "    originating turn, else \"thread:<session_id>\" - so a reader can trace a\n"
     + "    procedure back to the trace it came from. evidence_thread keeps the\n"
     + "    bare session id (the store record vocabulary already echoes it).\n"
+    + "\n"
+    + "    QUALITY GATE (2026-12-17): a parsed, structurally eligible playbook must\n"
+    + "    ALSO pass playbook_quality_errors - at least 3 concrete steps, a specific\n"
+    + "    reusable signature, a substantive precondition, at least one named failure\n"
+    + "    mode, no personal home path and no credential-shaped value. A playbook\n"
+    + "    that fails is OMITTED exactly like an ineligible session: the section is\n"
+    + "    still stripped from the summary and no kind=\"playbook\" write happens. The\n"
+    + "    shape contract (validate_playbook / PLAYBOOK_KEYS) is unchanged.\n"
+    + "\n"
+    + "    PROJECT PROVENANCE (2026-12-18): the summary's [MEMORY INDEX | project:\n"
+    + "    <slug>] header is read and its slug written to metadata[\"project\"] when\n"
+    + "    present. Optional: an absent or malformed header leaves the key out and\n"
+    + "    never blocks or alters the playbook write.\n"
     + "    \"\"\"\n"
     + "    from datetime import UTC, datetime\n"
     + "\n"
@@ -173,6 +192,8 @@ MEMORY_WRITE_BLOCK = (
     + "            parse_playbook,\n"
     + "            playbook_evidence_ref,\n"
     + "            playbook_key,\n"
+    + "            playbook_quality_errors,\n"
+    + "            project_from_memory_index,\n"
     + "            strip_playbook_section,\n"
     + "        )\n"
     + "    except ImportError:  # pragma: no cover - overlay module removed\n"
@@ -193,6 +214,16 @@ MEMORY_WRITE_BLOCK = (
     + "                session_id[:16],\n"
     + "            )\n"
     + "            return body\n"
+    + "        quality_errors = playbook_quality_errors(playbook)\n"
+    + "        if quality_errors:\n"
+    + "            log.info(\n"
+    + "                \"playbook quality gate: omitted weak playbook (key=%s, session=%s): %s\"\n"
+    + "                \" - section stripped from the summary, no playbook written\",\n"
+    + "                key_id,\n"
+    + "                session_id[:16],\n"
+    + "                \"; \".join(quality_errors)[:300],\n"
+    + "            )\n"
+    + "            return body\n"
     + "        if trace_messages is not None:\n"
     + "            # SERVER-SIDE OUTCOME (design note point 4): derived from\n"
     + "            # trace signals, never the model's self-assessment.\n"
@@ -210,6 +241,11 @@ MEMORY_WRITE_BLOCK = (
     + "            outcome_source = OUTCOME_UNVERIFIED\n"
     + "        playbook[\"outcome\"] = outcome\n"
     + "        signature = str(playbook.get(\"task_signature\") or \"\")\n"
+    + "        # Project provenance (2026-12-18): copied from the summary's\n"
+    + "        # [MEMORY INDEX | project: <slug>] header when present. Optional: an\n"
+    + "        # absent/malformed header leaves the metadata key out and never blocks\n"
+    + "        # the write.\n"
+    + "        project = project_from_memory_index(body)\n"
     + "        args = build_add_memory_arguments(\n"
     + "            format_playbook_section(playbook),\n"
     + "            session_id,\n"
@@ -238,6 +274,8 @@ MEMORY_WRITE_BLOCK = (
     + "                \"evidence_ref\": playbook_evidence_ref(session_id, request_id),\n"
     + "            }\n"
     + "        )\n"
+    + "        if project:\n"
+    + "            args[\"metadata\"][\"project\"] = project\n"
     + "        try:\n"
     + "            ok, detail = await mcp_call(args)\n"
     + "            if not ok:\n"
@@ -261,6 +299,7 @@ MEMORY_WRITE_BLOCK = (
     + "\n"
     + END_MARK
 )
+
 
 # Edit 6 - write_memory gains the optional trace_messages keyword (backward
 # compatible: keyword-only with a None default, so every existing caller
@@ -360,10 +399,23 @@ ROUTES_SITE_CANONICAL_NEW = (
 )
 ROUTES_SITE_CANONICAL_MARK = "        trace_messages=messages,\n"
 
-# Edit 12 - the gateway's own pinned-version test (soft edit).
-PIN_OLD_LINE = '    assert dist_mod.PROMPT_VERSION == "dsh-2026-10-09"\n'
-PIN_NEW_LINE = '    assert dist_mod.PROMPT_VERSION == "dsh-2026-11-10"  # playbook overlay bump\n'
-PIN_APPLIED_MARK = '    assert dist_mod.PROMPT_VERSION == "dsh-2026-11-10"'
+
+# Edit 12 - the gateway's own pinned-version test (soft edit). Both the stock
+# pin and a previous overlay pin (comment included) are upgraded to the bump.
+def _pin_old_lines() -> tuple[str, ...]:
+    lines = ['    assert dist_mod.PROMPT_VERSION == "' + STOCK_PROMPT_VERSION + '"' + "\n"]
+    for old in PREVIOUS_BUMP_VERSIONS:
+        lines.append('    assert dist_mod.PROMPT_VERSION == "' + old + '"' + PROMPT_VERSION_COMMENT + "\n")
+    return tuple(lines)
+
+
+def _pin_new_line(bump: str) -> str:
+    return '    assert dist_mod.PROMPT_VERSION == "' + bump + '"' + PROMPT_VERSION_COMMENT + "\n"
+
+
+def _pin_applied_mark(bump: str) -> str:
+    return '    assert dist_mod.PROMPT_VERSION == "' + bump + '"'
+
 
 COMPLETENESS_NOTE = (
     "note: document_is_complete() needs no edit - it checks REQUIRED_SECTIONS only,"
@@ -474,14 +526,23 @@ def _edit_version_bump(text: str | None, bump: str) -> tuple[Edit, str | None]:
             edit.status = "applied"
             edit.detail = "already " + bump
             return edit, text
-    if text.count(PROMPT_VERSION_OLD_LINE) != 1:
-        edit.status = "broken"
-        edit.detail = "expected exactly one '" + PROMPT_VERSION_OLD_LINE.strip() + "' line"
-        return edit, None
+    # Known transitions: the stock line (no comment) and each prior overlay
+    # bump (comment included). Exactly one must match; anything else is drift
+    # and a human reconciles it.
+    candidates: list[tuple[str, str]] = [
+        (STOCK_PROMPT_VERSION, 'PROMPT_VERSION = "' + STOCK_PROMPT_VERSION + '"' + "\n")
+    ]
+    for old in PREVIOUS_BUMP_VERSIONS:
+        candidates.append((old, 'PROMPT_VERSION = "' + old + '"' + PROMPT_VERSION_COMMENT + "\n"))
     new_line = applied_line + PROMPT_VERSION_COMMENT + "\n"
-    edit.new_text = text.replace(PROMPT_VERSION_OLD_LINE, new_line, 1)
-    edit.detail = PROMPT_VERSION_OLD_LINE.strip()[17:] + " -> " + bump
-    return edit, edit.new_text
+    for old, old_line in candidates:
+        if text.count(old_line) == 1:
+            edit.new_text = text.replace(old_line, new_line, 1)
+            edit.detail = old + " -> " + bump
+            return edit, edit.new_text
+    edit.status = "broken"
+    edit.detail = "expected exactly one known PROMPT_VERSION line (" + ", ".join(old for old, _ in candidates) + ")"
+    return edit, None
 
 
 def _edit_import_block(text: str | None) -> tuple[Edit, str | None]:
@@ -640,16 +701,17 @@ def _edit_pin_test(text: str | None, bump: str) -> Edit:
         edit.status = "skipped"
         edit.detail = "tests/test_distiller.py absent - pin edit skipped"
         return edit
-    if PIN_APPLIED_MARK in text:
+    if _pin_applied_mark(bump) in text:
         edit.status = "applied"
         edit.detail = "pin already at " + bump
         return edit
-    if text.count(PIN_OLD_LINE) != 1:
-        edit.status = "skipped"
-        edit.detail = "pinned line not found (test file changed) - NOT touched"
-        return edit
-    edit.new_text = text.replace(PIN_OLD_LINE, PIN_NEW_LINE, 1)
-    edit.detail = "would update the pinned version assertion (rewrites the expected value)"
+    for old_line in _pin_old_lines():
+        if text.count(old_line) == 1:
+            edit.new_text = text.replace(old_line, _pin_new_line(bump), 1)
+            edit.detail = "would update the pinned version assertion (rewrites the expected value)"
+            return edit
+    edit.status = "skipped"
+    edit.detail = "pinned line not found (test file changed) - NOT touched"
     return edit
 
 

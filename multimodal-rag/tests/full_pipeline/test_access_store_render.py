@@ -10,6 +10,11 @@ asserts the gating contract:
     security.* block leaks nothing), "true" only when security.accessStore;
   * RAG_ACCESS_DENY_SELECT and RAG_MEMORY_DEFAULT render only when set
     (empty values render nothing — no empty-string env noise);
+  * RAG_PLAYBOOKS_ENABLED (shared playbooks, Feature A) is ALWAYS rendered as
+    an explicit boolean (default "true"; an explicit false renders "false" —
+    the code default is ON, so the template must never use Helm's `default
+    true`), and RAG_PLAYBOOK_DEFAULT renders only when set (like
+    RAG_MEMORY_DEFAULT — no empty-string env noise);
   * RAG_ACCESS_SELF_MINT is GATED and default-OFF (the P0-1 remediation,
     2026-10-16: the default-on posture let a spoofed proxy identity mint a
     durable key) — absent on the default render, rendered only for an explicit
@@ -164,3 +169,39 @@ def test_trust_proxy_identity_defaults_off(chart):
     assert 'RAG_TRUST_PROXY_IDENTITY: "false"' in env
     on = _configmap(_render_ok(chart, "--set", "security.trustProxyIdentity=true"))
     assert 'RAG_TRUST_PROXY_IDENTITY: "true"' in on
+
+
+@pytest.mark.skipif(not _helm_available(), reason="helm binary not available")
+@pytest.mark.parametrize("chart", CHARTS)
+def test_playbook_envs_render_and_opt_out_is_explicit(chart):
+    """Shared playbooks (Feature A, 2026-12-17).
+
+    RAG_PLAYBOOKS_ENABLED is ALWAYS rendered as an explicit boolean: the code
+    default is ON, so an omitted env would silently re-enable the feature and
+    a `| default true` template could never render "false" for an opt-out.
+    RAG_PLAYBOOK_DEFAULT renders only when set, like RAG_MEMORY_DEFAULT (an
+    empty default renders no key — no empty-string env noise).
+    """
+    env = _configmap(_render_ok(chart))
+    assert 'RAG_PLAYBOOKS_ENABLED: "true"' in env
+    assert "RAG_PLAYBOOK_DEFAULT" not in env
+    # Explicit opt-out renders "false" (the `| default true` trap).
+    off = _configmap(_render_ok(chart, "--set", "security.playbooksEnabled=false"))
+    assert 'RAG_PLAYBOOKS_ENABLED: "false"' in off
+    assert "RAG_PLAYBOOK_DEFAULT" not in off
+    # A non-empty deployment default renders; the flag stays explicit.
+    defaulted = _configmap(_render_ok(chart, "--set", "security.playbookDefault=team-playbooks"))
+    assert 'RAG_PLAYBOOKS_ENABLED: "true"' in defaulted
+    assert 'RAG_PLAYBOOK_DEFAULT: "team-playbooks"' in defaulted
+    # Both together: the opt-out must not flip back on.
+    both = _configmap(
+        _render_ok(
+            chart,
+            "--set",
+            "security.playbooksEnabled=false",
+            "--set",
+            "security.playbookDefault=team-playbooks",
+        )
+    )
+    assert 'RAG_PLAYBOOKS_ENABLED: "false"' in both
+    assert 'RAG_PLAYBOOK_DEFAULT: "team-playbooks"' in both

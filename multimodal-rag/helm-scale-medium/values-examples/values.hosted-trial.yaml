@@ -44,7 +44,7 @@ replicaCount: 2
 image:
   # Packaged with the chart — leave as-is unless you built your own image.
   repository: ghcr.io/ai-solution-eng/multimodal-rag-mcp
-  tag: v6.7.0
+  tag: v7.1.0
   pullPolicy: IfNotPresent
 
 qdrant:
@@ -255,6 +255,12 @@ security:
   # accessSelfMint stays inert while accessStore is false; set it true to mint
   # per-identity keys for the oauth2-proxy identities.
   memoryDefault: ''
+  # Shared playbooks (team procedural memory) — ON by default; playbook writes
+  # use the playbook dataset when one resolves and recall merges both scopes.
+  playbooksEnabled: true
+  # Deployment-wide default shared playbook dataset (e.g. team-playbooks);
+  # empty = no shared default. Callers without a personal binding use it.
+  playbookDefault: ''
   # Gate /metrics behind an API key (false = public in-cluster exposition).
   metricsAuth: false
 

@@ -73,13 +73,16 @@ def test_playbook_key_empty_signature_does_not_raise():
     assert len(playbook.playbook_key("")) == 64
 
 
-def test_rank_orders_by_smoothed_success_rate():
+def test_rank_orders_by_wilson_confidence():
+    """Equal relevance (default 1.0), so utility follows Wilson confidence: 9/2 > 1/0 > 1/4."""
     records = [
         {"memory_id": "weak", "success_count": 1, "fail_count": 4},
         {"memory_id": "strong", "success_count": 9, "fail_count": 2},
         {"memory_id": "single", "success_count": 1, "fail_count": 0},
     ]
-    assert [row["memory_id"] for row in playbook.rank_playbooks(records)] == ["strong", "single", "weak"]
+    ranked = playbook.rank_playbooks(records)
+    assert [row["memory_id"] for row in ranked] == ["strong", "single", "weak"]
+    assert ranked[0]["confidence"] > ranked[1]["confidence"] > ranked[2]["confidence"]
 
 
 def test_rank_puts_unproven_last_even_when_its_smoothed_score_is_higher():
@@ -120,7 +123,10 @@ def test_rank_tolerates_garbage_counters_and_non_dicts():
             {"memory_id": "neg", "success_count": -4, "fail_count": 1},
         ]
     )
-    assert [row["memory_id"] for row in ranked] == ["neg", "junk"]
+    # A failure-only record (failed) sorts AFTER a never-scored one (unproven)
+    # at equal utility; _count(-4) clamps the garbage counter to 0.
+    assert [row["memory_id"] for row in ranked] == ["junk", "neg"]
+    assert [row["evidence"] for row in ranked] == [playbook.UNPROVEN, playbook.FAILED]
     assert ranked[0]["success_count"] == 0
     assert ranked[1]["success_count"] == 0
 
@@ -179,6 +185,8 @@ def test_format_recall_renders_the_disagreement_line():
     assert "DISAGREEMENT" in text
     assert "divergent steps" in text
     assert "(6/1)" in text and "(1/4)" in text
+    assert "proven (6 ok / 1 failed)" in text
+    assert "proven (1 ok / 4 failed)" in text
     assert "must not collapse" in text
     assert "memory_id: a" in text
 

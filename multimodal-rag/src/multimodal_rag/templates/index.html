@@ -363,6 +363,16 @@
   }
   .star.starred { color: var(--yellow); }
   .star:hover { transform: scale(1.15); }
+
+  /* Shared-playbook binding control (Feature A): mirrored from the ★ star,
+     with a distinct glyph pair — active 📘 / inactive ▷. */
+  .playbook {
+    background: none; border: none; cursor: pointer; padding: 4px 6px;
+    font-size: 1.05rem; line-height: 1; color: var(--text-muted);
+    transition: transform .15s;
+  }
+  .playbook.bound { color: var(--accent); }
+  .playbook:hover { transform: scale(1.15); }
   .unlock-form {
     display: none; flex-basis: 100%;
     margin-top: 10px; padding-top: 12px; border-top: 1px dashed var(--border);
@@ -550,6 +560,14 @@
     <div id="access-dataset-list"><div class="empty-state">No datasets are visible to this identity.</div></div>
     <div id="access-memory-hint" class="muted" style="margin-top:12px">
       ★ marks the dataset your MCP client uses for long-term memory (server-side per-identity binding when the access store is on; browser preference otherwise).
+    </div>
+    <!-- Feature A: shared playbooks. Hidden unless the deployment enables the
+         feature (RAG_PLAYBOOKS_ENABLED); the per-row 📘/▷ binding control is
+         rendered only when the access store can persist it. Unique access-*
+         ids so the /access page markup is not shadowed in the merged shell. -->
+    <div id="access-playbook-hint" class="muted" style="margin-top:8px;display:none">
+      <span aria-hidden="true">📘</span> Shared playbooks: <span id="access-playbook-status"></span>
+      <button type="button" class="btn btn-outline btn-sm" id="access-playbook-clear-btn" style="display:none;margin-left:8px" onclick="clearPlaybookBinding()" title="Stop using your personal binding and follow the deployment default again">Use deployment default</button>
     </div>
   </div>
   <div class="muted" style="margin:0 4px">
@@ -4595,6 +4613,7 @@ function handleAuthRejected(message) {
   selections = {};
   accessStoreOn = false;
   serverMemory = '';
+  applyPlaybookSelectionState(null);
   openUnlockRow = null;
   unlockError = null;
   openSelectRow = null;
@@ -4645,6 +4664,12 @@ let serverMemory = '';      // server-side ★ binding (D16; empty = none/local)
 let selections = {};        // dataset name → {selected_at, source, has_password}
 let accessStoreOn = false;  // RAG_ACCESS_STORE enabled (server-side ★ + checkboxes)
 let _accessLoaded = false;
+// Feature A — shared-playbooks state (GET /api/access/selections; absent
+// fields on a pre-feature server leave these false/empty = feature off).
+let playbooksOn = false;    // RAG_PLAYBOOKS_ENABLED
+let playbookDefault = '';   // deployment default playbook dataset ('' = none)
+let serverPlaybook = '';    // stored EXPLICIT binding ('' = none → default)
+let playbookEffective = ''; // dataset MCP playbook tools resolve ('' = none)
 
 function starredDataset() {
   // D16: the server-side binding wins when the access store is on (it is
@@ -4673,9 +4698,11 @@ async function loadAccessDatasets() {
     accessStoreOn = !!(sel && sel.enabled);
     selections = (sel && sel.selections) || {};
     serverMemory = (sel && sel.memory_dataset) || '';
+    applyPlaybookSelectionState(sel);
   } catch (e) {
     accessStoreOn = false;
     selections = {};
+    applyPlaybookSelectionState(null);
   }
   renderAccessList();
   renderAccessMemorySummary();
@@ -4730,6 +4757,8 @@ function renderAccessRow(d) {
   // underneath (re-selecting is then password-free).
   const isSelected = (!!selEntry || aclGranted) && !excluded;
   const pwSaved = !!(selEntry && selEntry.has_password);
+  // Feature A: this row is the caller's EXPLICIT shared-playbook binding.
+  const playbookBound = playbookBindingOn() && serverPlaybook === name;
 
   // Lock state per spec: unlocked → 🔓 unlocked, locked → 🔒 locked,
   // no password → no lock icon at all.  The checkbox state reads:
@@ -4745,7 +4774,8 @@ function renderAccessRow(d) {
   // dataset (which only its ACL grants reach).
   const publicState = d.public === true ? ' · 🌐 global (password-free selection for everyone)' : '';
   const ownerState = d.created_by ? ' · by ' + escHtml(d.created_by) : '';
-  const meta = `${count} document${count === 1 ? '' : 's'}${lockState ? ' · ' + lockState : ''}${selState}${publicState}${exclState}${ownerState}`;
+  const playbookState = playbookBound ? ' · 📘 shared-playbook binding' : '';
+  const meta = `${count} document${count === 1 ? '' : 's'}${lockState ? ' · ' + lockState : ''}${selState}${publicState}${exclState}${ownerState}${playbookState}`;
 
   // D16 checkbox column (access store on): PRE-CHECKED when the dataset is
   // already reachable (operator/admin grant or self-selection) — a user
@@ -4801,6 +4831,19 @@ function renderAccessRow(d) {
 
   const star = `<button class="star${starred ? ' starred' : ''}" onclick="toggleStar(this)" title="Use as memory dataset" aria-label="Use as memory dataset">${starred ? '★' : '☆'}</button>`;
 
+  // Feature A: shared-playbook binding control — mirrors the ★ (one explicit
+  // binding at a time; clicking the active glyph clears it back to the
+  // deployment default).  Rendered only when the feature is on AND the access
+  // store can persist the binding; a pre-feature/pre-store deployment shows
+  // the row exactly as before.  Active glyph 📘, inactive ▷.
+  let playbookBtn = '';
+  if (playbookBindingOn()) {
+    const pbTitle = playbookBound
+      ? 'Shared playbook dataset (click to clear your binding)'
+      : 'Use as shared playbook dataset';
+    playbookBtn = `<button class="playbook${playbookBound ? ' bound' : ''}" onclick="togglePlaybook(this)" title="${pbTitle}" aria-label="${pbTitle}" aria-pressed="${playbookBound ? 'true' : 'false'}">${playbookBound ? '📘' : '▷'}</button>`;
+  }
+
   // The dataset name travels ONLY via the row's data-name attribute (escaped
   // here); handlers read it back decoded via closest('.dataset-item').
   let formHtml = '';
@@ -4835,7 +4878,7 @@ function renderAccessRow(d) {
         <div class="dataset-name">${escHtml(name)}</div>
         <div class="dataset-meta">${meta}</div>
       </div>
-      <div class="dataset-actions">${checkbox}${star}${action}</div>
+      <div class="dataset-actions">${checkbox}${star}${playbookBtn}${action}</div>
       ${formHtml}
     </div>`;
 }
@@ -4851,10 +4894,12 @@ function renderAccessList() {
     container.innerHTML = `<div class="empty-state">${accessDatasets.length === 0
       ? 'No datasets are visible to this identity.'
       : 'No datasets match the current filter.'}</div>`;
+    renderPlaybookHint();
     return;
   }
   container.innerHTML = rows.map(renderAccessRow).join('');
   applyTtlPolicy();   // freshly rendered forms must respect the server's TTL bound
+  renderPlaybookHint();
 }
 
 // D23 addendum: the ★ binding gets the FIRST slot of the Access pane — a
@@ -5294,6 +5339,108 @@ async function toggleStar(btn) {
   else localStorage.setItem(LS_MEMORY, name);
   renderAccessList();
   renderAccessMemorySummary();
+}
+
+// -----------------------------------------------------------------------
+// Shared-playbook binding (Feature A; server-side per-key, mirrors the ★)
+//
+// One EXPLICIT binding at a time, stored in the access store (POST
+// /api/access/playbook-dataset).  An empty binding = follow the deployment
+// default (RAG_PLAYBOOK_DEFAULT).  The status line reports the EFFECTIVE
+// dataset the MCP playbook tools resolve (the binding when accessible, else
+// the default) — computed from the /api/access/selections fields, never from
+// whoami (the Access tab must work with only its own key).
+// -----------------------------------------------------------------------
+
+function applyPlaybookSelectionState(sel) {
+  // Feature A: the shared-playbook fields are ABSENT on a pre-feature server —
+  // absent means feature off, never a crash (graceful degradation).  A null
+  // *sel* resets everything (store off / auth rejected / selections failure).
+  playbooksOn = !!(sel && sel.playbooks_enabled);
+  playbookDefault = (sel && sel.playbook_default) || '';
+  serverPlaybook = (sel && sel.playbook_dataset) || '';
+  playbookEffective = (sel && sel.playbook_effective) || '';
+}
+
+function playbookBindingOn() {
+  // The binding lives server-side per key (the MCP playbook tools read it),
+  // so the per-row control needs BOTH the feature flag and the access store.
+  // The status line still renders when only the feature is on (showing the
+  // deployment default / effective store).
+  return playbooksOn && accessStoreOn;
+}
+
+function applyPlaybookResponse(res) {
+  // POST response: {status, message, playbook_dataset, playbook_effective}
+  serverPlaybook = (res && res.playbook_dataset) || '';
+  playbookEffective = (res && res.playbook_effective) || '';
+}
+
+function renderPlaybookHint() {
+  const box = document.getElementById('access-playbook-hint');
+  const status = document.getElementById('access-playbook-status');
+  const clearBtn = document.getElementById('access-playbook-clear-btn');
+  if (!box || !status || !clearBtn) return;
+  if (!playbooksOn) {
+    box.style.display = 'none';   // feature off (or a pre-feature server)
+    clearBtn.style.display = 'none';
+    return;
+  }
+  box.style.display = 'block';
+  let text;
+  if (serverPlaybook) {
+    if (playbookEffective === serverPlaybook) {
+      text = `your binding is '${serverPlaybook}' — effective: '${serverPlaybook}'`;
+    } else if (playbookEffective) {
+      text = `your binding '${serverPlaybook}' is not accessible right now — falling back to the deployment default '${playbookEffective}' (effective)`;
+    } else {
+      text = `your binding '${serverPlaybook}' is not accessible right now, and no deployment default resolves — playbook writes stay in your personal memory`;
+    }
+  } else if (playbookEffective) {
+    text = `no personal binding — following the deployment default '${playbookDefault || playbookEffective}' (effective: '${playbookEffective}')`;
+  } else if (playbookDefault) {
+    text = `the deployment default '${playbookDefault}' is not accessible to this key — no shared playbook dataset resolves (playbook writes stay in your personal memory)`;
+  } else {
+    text = 'no deployment default is configured — no shared playbook dataset resolves (playbook writes stay in your personal memory)';
+  }
+  if (!accessStoreOn) {
+    text += ' — per-key binding needs the access store (RAG_ACCESS_STORE), so it is read-only here';
+  }
+  status.textContent = text;   // textContent — dataset names are never markup
+  clearBtn.style.display = (serverPlaybook && accessStoreOn) ? 'inline-flex' : 'none';
+}
+
+async function togglePlaybook(btn) {
+  const name = rowNameFrom(btn);
+  if (!name || !playbookBindingOn()) return;
+  // Single explicit binding: clicking the active glyph clears it (back to the
+  // deployment default); clicking another row moves the binding there.
+  const binding = (serverPlaybook === name) ? null : name;
+  try {
+    const res = await api('POST', '/api/access/playbook-dataset',
+      binding ? { dataset: binding } : {});
+    applyPlaybookResponse(res);
+    toast(res.message || (binding ? `📘 '${name}' bound as your shared playbook dataset` : 'Playbook binding cleared'));
+  } catch (e) {
+    if (e.status === 401) { handleAuthRejected('Your credentials were rejected by the server'); return; }
+    toast(e.message || 'Playbook binding failed', 'error');
+  }
+  renderAccessList();
+}
+
+async function clearPlaybookBinding() {
+  // The status line's "Use deployment default": drop the explicit binding so
+  // the caller follows RAG_PLAYBOOK_DEFAULT again.
+  if (!playbookBindingOn() || !serverPlaybook) return;
+  try {
+    const res = await api('POST', '/api/access/playbook-dataset', {});
+    applyPlaybookResponse(res);
+    toast(res.message || 'Playbook binding cleared');
+  } catch (e) {
+    if (e.status === 401) { handleAuthRejected('Your credentials were rejected by the server'); return; }
+    toast(e.message || 'Could not clear the playbook binding', 'error');
+  }
+  renderAccessList();
 }
 
 // Escape closes the open inline unlock form (dropping the typed password).

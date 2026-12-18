@@ -10,6 +10,22 @@
 # dataset names carry hyphens/dots that envFrom would silently drop).
 # A protected dataset WITHOUT a matching key is skipped with a loud
 # SKIP-PROTECTED log line naming the missing key — never silently.
+#
+# CONTENT-HASH DEDUPE (hash v1, see src/multimodal_rag/backup_manifest.py):
+# the archive bytes are NOT stable between exports (gzip mtime, tar member
+# mtimes/uid/gid, and json.dumps payload key order all vary), so each export
+# is hashed on its LOGICAL content: canonical JSON for meta.json, sorted
+# per-line canonical JSON hashes for documents.jsonl, and name/size/sha256
+# for every other regular member.  Before uploading, the tick compares that
+# hash with <dataset>/.backup-manifest.json latest.content_sha256 (one tiny
+# GET; fallback: HEAD the newest existing .tar.gz and read its S3 Metadata
+# content-sha256; if neither exists this export is the baseline).  Equal ->
+# the export is NOT uploaded (log SKIP-IDENTICAL, counted as unchanged) and
+# the manifest is left untouched; different -> upload with object Metadata
+# content-sha256 + rewrite the manifest (latest + add object).  Retention
+# prunes only .tar.gz objects older than retentionDays, NEVER the newest
+# .tar.gz per dataset and NEVER the manifest — so an unchanged dataset keeps
+# its single stored copy even past retentionDays.
 apiVersion: batch/v1
 kind: CronJob
 metadata:
@@ -130,6 +146,20 @@ spec:
                 - -c
                 - |
                   import os, datetime, tempfile, boto3, httpx
+                  from multimodal_rag.backup_manifest import (
+                      backup_keys_for_dataset,
+                      content_sha256,
+                      latest_backup_key,
+                      latest_content_sha256,
+                      manifest_bytes,
+                      manifest_key,
+                      new_manifest,
+                      normalize_content_sha256,
+                      parse_manifest,
+                      record_backup,
+                      retention_plan,
+                      utc_now_iso,
+                  )
 
                   # The deployment REST key from the model-keys Secret (envFrom
                   # below) — without this header every call 401s under
@@ -149,11 +179,65 @@ spec:
                       aws_access_key_id=os.environ.get("S3_ACCESS_KEY_ID") or None,
                       aws_secret_access_key=os.environ.get("S3_SECRET_ACCESS_KEY") or None,
                   )
+
+                  def _not_found(exc):
+                      code = str(getattr(exc, "response", {}).get("Error", {}).get("Code", ""))
+                      return code in ("NoSuchKey", "404", "NotFound")
+
+                  def _list_objects(prefix=None):
+                      objs, token = [], None
+                      while True:
+                          kw = {"Bucket": bucket}
+                          if prefix:
+                              kw["Prefix"] = prefix
+                          if token:
+                              kw["ContinuationToken"] = token
+                          r = s3.list_objects_v2(**kw)
+                          objs += r.get("Contents", [])
+                          if not r.get("IsTruncated"):
+                              return objs
+                          token = r.get("NextContinuationToken")
+
+                  def _read_manifest(name):
+                      # One tiny GET.  A missing manifest (NoSuchKey) -> None;
+                      # a corrupt/wrong-version one also parses to None.  Any
+                      # other S3 error propagates and fails this dataset.
+                      try:
+                          obj = s3.get_object(Bucket=bucket, Key=manifest_key(name))
+                      except Exception as exc:
+                          if _not_found(exc):
+                              return None
+                          raise
+                      return parse_manifest(obj["Body"].read())
+
+                  def _prior_from_metadata(name):
+                      # Fallback when no usable manifest: HEAD the newest
+                      # existing .tar.gz under <name>/ and read its object
+                      # Metadata content-sha256 (set by this job on upload).
+                      # Returns (key, content_sha256, compressed_size) or Nones.
+                      items = _list_objects(name + "/")
+                      keys = [o["Key"] for o in items]
+                      sizes = {o["Key"]: o.get("Size") for o in items}
+                      backups = backup_keys_for_dataset(keys, name)
+                      if not backups:
+                          return None, None, None
+                      latest = backups[-1]
+                      try:
+                          head = s3.head_object(Bucket=bucket, Key=latest)
+                      except Exception as exc:
+                          if _not_found(exc):
+                              return None, None, None
+                          raise
+                      metadata = head.get("Metadata") or {}
+                      digest_hex = normalize_content_sha256(metadata.get("content-sha256"))
+                      size = head.get("ContentLength", sizes.get(latest))
+                      return latest, digest_hex, size if isinstance(size, int) else None
+
                   stamp = datetime.datetime.now(datetime.UTC).strftime("%Y%m%d-%H%M%S")
                   resp = httpx.get(f"{api}/api/datasets", headers=headers or None, timeout=30.0)
                   resp.raise_for_status()
                   datasets = resp.json().get("datasets", [])
-                  exported = skipped = failed = 0
+                  exported = unchanged = skipped = failed = 0
                   for ds in datasets:
                       name = ds.get("name", "")
                       if not name:
@@ -171,6 +255,7 @@ spec:
                               skipped += 1
                               continue
                       try:
+                          key = f"{name}/{stamp}.tar.gz"
                           with tempfile.NamedTemporaryFile(suffix=".tar.gz") as f:
                               export_headers = dict(headers)
                               if pw:
@@ -180,10 +265,44 @@ spec:
                                   for chunk in r.iter_bytes():
                                       f.write(chunk)
                               f.flush()
-                              key = f"{name}/{stamp}.tar.gz"
-                              s3.upload_file(f.name, bucket, key)
-                          print(f"[backup] {name} -> s3://{bucket}/{key}")
-                          exported += 1
+                              # Canonical content hash (hash v1): stable across
+                              # gzip/tar metadata and JSON key order / doc line
+                              # order; sensitive to any real content change.
+                              digest = content_sha256(f.name)
+                              size = os.path.getsize(f.name)
+                              prev_manifest = _read_manifest(name)
+                              prev_hash = latest_content_sha256(prev_manifest)
+                              prev_key = latest_backup_key(prev_manifest)
+                              prev_source = "manifest"
+                              if prev_hash is None:
+                                  prev_key, prev_hash, prev_size = _prior_from_metadata(name)
+                                  prev_source = "object-metadata"
+                                  if prev_manifest is None and prev_hash is not None and prev_size is not None:
+                                      # No manifest yet, but the fallback HEAD
+                                      # identified the last stored object: seed
+                                      # the manifest we are about to write with it
+                                      # so the new upload is added, not substituted.
+                                      prev_manifest = new_manifest(
+                                          name, objects={prev_key: {"content_sha256": prev_hash, "size": prev_size}}
+                                      )
+                              if prev_hash is not None and digest == prev_hash:
+                                  # Identical content: do NOT upload, do NOT touch
+                                  # the manifest (latest stays the last unique
+                                  # stored object).
+                                  print(f"[backup] SKIP-IDENTICAL {name}: content sha256 {digest} matches {prev_source} {prev_key}; not uploading {key}")
+                                  unchanged += 1
+                                  continue
+                              s3.upload_file(f.name, bucket, key, ExtraArgs={"Metadata": {"content-sha256": digest}})
+                              updated = record_backup(prev_manifest, name, key, digest, size, last_modified=utc_now_iso())
+                              try:
+                                  s3.put_object(Bucket=bucket, Key=manifest_key(name), Body=manifest_bytes(updated), ContentType="application/json")
+                              except Exception as exc:
+                                  raise RuntimeError(f"uploaded {key} but manifest update failed: {exc}") from exc
+                              if prev_hash is None:
+                                  print(f"[backup] {name} -> s3://{bucket}/{key} (baseline content sha256 {digest}, {size} bytes)")
+                              else:
+                                  print(f"[backup] {name} -> s3://{bucket}/{key} (content sha256 {digest}, {size} bytes)")
+                              exported += 1
                       except Exception as exc:
                           print(f"[backup] FAILED {name}: {exc}")
                           failed += 1
@@ -191,36 +310,25 @@ spec:
                   if retention > 0:
                       try:
                           cutoff = datetime.datetime.now(datetime.UTC) - datetime.timedelta(days=retention)
-                          pruned = 0
-                          prefixes, token = [], None
-                          while True:
-                              kw = {"Bucket": bucket, "Delimiter": "/"}
-                              if token:
-                                  kw["ContinuationToken"] = token
-                              r = s3.list_objects_v2(**kw)
-                              prefixes += [p["Prefix"] for p in r.get("CommonPrefixes", [])]
-                              if not r.get("IsTruncated"):
-                                  break
-                              token = r.get("NextContinuationToken")
-                          for pfx in prefixes:
-                              token = None
-                              while True:
-                                  kw = {"Bucket": bucket, "Prefix": pfx}
-                                  if token:
-                                      kw["ContinuationToken"] = token
-                                  r = s3.list_objects_v2(**kw)
-                                  stale = [{"Key": o["Key"]} for o in r.get("Contents", []) if o["LastModified"] < cutoff]
-                                  while stale:
-                                      s3.delete_objects(Bucket=bucket, Delete={"Objects": stale[:1000], "Quiet": True})
-                                      pruned += len(stale[:1000])
-                                      stale = stale[1000:]
-                                  if not r.get("IsTruncated"):
-                                      break
-                                  token = r.get("NextContinuationToken")
-                          print(f"[backup] retention: pruned {pruned} object(s) older than {retention}d")
+                          # Never prunes .backup-manifest.json or any non-.tar.gz
+                          # object; protects the newest .tar.gz of every dataset
+                          # (by key stamp AND LastModified) regardless of age.
+                          plan = retention_plan(_list_objects(), cutoff)
+                          stale = [{"Key": k} for k in plan.prune_keys]
+                          pruned = delete_errors = 0
+                          while stale:
+                              batch = stale[:1000]
+                              res = s3.delete_objects(Bucket=bucket, Delete={"Objects": batch, "Quiet": True})
+                              errs = res.get("Errors", []) if isinstance(res, dict) else []
+                              delete_errors += len(errs)
+                              pruned += len(batch) - len(errs)
+                              stale = stale[1000:]
+                          print(f"[backup] retention: pruned {pruned} object(s) older than {retention}d; protected {len(plan.protected_keys)} newest backup(s) (the manifest and each dataset's newest .tar.gz are never pruned)")
+                          if delete_errors:
+                              print(f"[backup] retention: WARNING {delete_errors} delete error(s) - affected objects were kept")
                       except Exception as exc:
                           print(f"[backup] retention prune failed (non-fatal): {exc}")
-                  print(f"[backup] done: {exported} exported, {skipped} skipped (protected), {failed} failed")
+                  print(f"[backup] done: {exported} exported, {unchanged} unchanged, {skipped} skipped (protected), {failed} failed")
                   # P2-9 (2026-11-10 audit): ANY failed dataset fails the tick -
                   # a 3/10 backup must not report Job Succeeded.  The next tick
                   # retries every dataset; exports are idempotent

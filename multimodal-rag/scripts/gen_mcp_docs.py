@@ -38,6 +38,11 @@ NEEDS_COLUMNS: dict[str, tuple[str, str]] = {
     "end_short_term_memory": ("no", "—"),
     "memory_status": ("no", "—"),
     "set_memory_dataset": ("no", "—"),
+    # Shared playbooks (Feature A): like set_memory_dataset, the optional
+    # dataset_name binds an explicit playbook dataset and omitting it clears
+    # the binding (back to the deployment default) — the server resolves the
+    # rest, so the table reports "no" dataset_name / "—" password.
+    "set_playbook_dataset": ("no", "—"),
     "search_dataset": ("yes", "if protected"),
     "search_datasets": ("no", "never"),
     "get_dataset_files": ("yes", "if protected"),

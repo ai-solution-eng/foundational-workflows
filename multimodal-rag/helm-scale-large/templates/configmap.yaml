@@ -125,6 +125,17 @@ data:
   # MEMORY_DATASET env -> an explicit argument. Prefer MEMORY_DATASET.
   RAG_MEMORY_DEFAULT: {{ .Values.security.memoryDefault | quote }}
   {{- end }}
+  # Shared playbooks (team procedural memory) — ALWAYS rendered: the feature is
+  # ON by default (the app's unset default is enabled too) and the env must
+  # render "false" when an operator opts out. Read per request.
+  # NOT '| default true' — sprig treats false as empty, which would make the
+  # knob impossible to turn off; the chart's values.yaml always defines it.
+  RAG_PLAYBOOKS_ENABLED: {{ .Values.security.playbooksEnabled | quote }}
+  {{- if .Values.security.playbookDefault }}
+  # Deployment-wide default shared playbook dataset — rendered ONLY when set
+  # (empty default renders nothing). A caller's own /access binding wins.
+  RAG_PLAYBOOK_DEFAULT: {{ .Values.security.playbookDefault | quote }}
+  {{- end }}
   # -- Scale tuning ----------------------------------------------------------
   # Per-worker thread pool for blocking RAG work
   SYNC_POOL_SIZE: {{ .Values.app.syncPoolSize | quote }}

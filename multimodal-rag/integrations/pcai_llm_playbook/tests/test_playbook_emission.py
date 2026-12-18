@@ -50,11 +50,28 @@ def _load(name: str, path: Path) -> Any:
 pb = _load("pcai_llm_playbook_overlay_playbook", _PLAYBOOK_PATH)
 patcher = _load("pcai_llm_playbook_overlay_patcher", _PATCHER_PATH)
 
+# Passes BOTH the shape contract and the 2026-12-17 QUALITY gate: specific
+# reusable signature, three concrete steps (>=16 chars each), an observable
+# precondition and a named failure mode.
 _VALID: dict[str, Any] = {
     "task_signature": "recover a stuck pod finalizer",
     "applies_when": ["deletionTimestamp set"],
-    "steps": ["check finalizers", "check webhook"],
+    "steps": [
+        "check the pod finalizers and deletionTimestamp",
+        "inspect the admission webhook chain for the stuck finalizer",
+        "clear the blocking finalizer and verify the pod is recreated",
+    ],
     "failure_modes": ["assumed RBAC"],
+    "outcome": "success",
+}
+
+# A shape-valid WEAK playbook: validate_playbook accepts it, the quality gate
+# (and therefore the emission path) refuses it.
+_WEAK: dict[str, Any] = {
+    "task_signature": "fix a bug",
+    "applies_when": ["the code is broken"],
+    "steps": ["check the logs", "done"],
+    "failure_modes": ["none"],
     "outcome": "success",
 }
 
@@ -451,7 +468,7 @@ def test_infer_outcome_never_raises_on_garbage() -> None:
 
 
 def test_contract_constants() -> None:
-    assert pb.PROMPT_VERSION_BUMP == "dsh-2026-11-10"
+    assert pb.PROMPT_VERSION_BUMP == "dsh-2026-12-17"
     assert pb.OPTIONAL_SECTIONS == ("## Playbook",)
     assert pb.PLAYBOOK_KEYS == (
         "task_signature",
@@ -473,6 +490,77 @@ def test_playbook_prompt_states_gate_and_shape() -> None:
     assert '"outcome"' in prompt
     assert "## How to proceed" in prompt
     assert "NEVER from your self-assessment" in prompt
+    # 2026-12-17: reusable-procedure guidance for the shared store
+    assert "ONE-OFF" in prompt
+    assert "at least 5 words / 24 chars" in prompt
+    assert "at least two domain-bearing words" in prompt
+    assert "Each entry >= 12" in prompt
+    assert "3-15 ordered, imperative, executable actions" in prompt
+    assert "Each step >= 16 chars" in prompt
+    assert "1-8 named traps" in prompt
+    assert "Never include credentials, tokens, API keys, passwords" in prompt
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-17 quality gate: a deterministic write-path floor
+# ---------------------------------------------------------------------------
+
+
+def test_quality_gate_rejects_weak_and_accepts_valid() -> None:
+    assert pb.playbook_quality_errors(_VALID) == []
+    weak_errors = pb.playbook_quality_errors(_WEAK)
+    assert weak_errors, "the shape-valid weak playbook must fail the quality gate"
+    assert any(e.startswith("steps:") for e in weak_errors)
+    assert any(e.startswith("task_signature:") for e in weak_errors)
+
+
+def test_quality_gate_leaves_validation_and_parsing_unchanged() -> None:
+    # validate_playbook and PLAYBOOK_KEYS are untouched: a weak object is still
+    # shape-valid and still parses back (stored records keep working); only the
+    # emission path consults the gate.
+    assert pb.validate_playbook(_WEAK) == []
+    assert pb.parse_playbook(_summary_doc(json.dumps(_WEAK))) == _WEAK
+
+
+@pytest.mark.parametrize(
+    "signature",
+    [
+        "fix a bug",
+        "Fix the login bug",
+        "Deploy the app",
+        "Debug the failing test",
+        "Update the docs",
+        "Debug an issue with the gateway",
+        "Recover my stuck pod during this session",
+        "Update the ModelManager catalog under /home/andrew/Code/HPE/ModelManager",
+    ],
+)
+def test_quality_gate_rejects_generic_short_or_private_signatures(signature: str) -> None:
+    assert pb.playbook_quality_errors(dict(_VALID, task_signature=signature))
+
+
+def test_quality_gate_rejects_placeholder_steps_and_missing_traps() -> None:
+    assert pb.playbook_quality_errors(dict(_VALID, steps=["check the pod finalizers", "TODO", "TBD"]))
+    assert pb.playbook_quality_errors(dict(_VALID, failure_modes=[]))
+    assert pb.playbook_quality_errors(dict(_VALID, applies_when=["always"]))
+
+
+def test_quality_gate_boundaries_stay_inside_validation_bounds() -> None:
+    assert pb.SIGNATURE_MIN_CHARS <= pb.QUALITY_MIN_SIGNATURE_CHARS <= pb.SIGNATURE_MAX_CHARS
+    assert pb.QUALITY_MIN_STEPS <= pb.STEPS_MAX
+    assert pb.QUALITY_MIN_SUBSTANTIVE_STEPS <= pb.STEPS_MAX
+    assert pb.QUALITY_MIN_PRECONDITIONS <= pb.APPLIES_WHEN_MAX
+    assert pb.QUALITY_MIN_FAILURE_MODES <= pb.FAILURE_MODES_MAX
+
+
+def test_quality_gate_rejects_credentials_without_echoing_the_value() -> None:
+    # Split literal: no contiguous credential-shaped run lives in this source.
+    secret = "sk-" + "a" * 24
+    errors = pb.playbook_quality_errors(
+        dict(_VALID, steps=["export the key " + secret, _VALID["steps"][1], _VALID["steps"][2]])
+    )
+    assert any("credential-like material" in e for e in errors)
+    assert not any(secret in e for e in errors)
 
 
 def test_format_playbook_section_round_trips_through_parse() -> None:
@@ -500,7 +588,7 @@ def test_apply_makes_every_edit_and_is_idempotent(tmp_path: Path) -> None:
     assert copied.read_bytes() == _PLAYBOOK_PATH.read_bytes()
 
     distiller = (root / "src/pcai_llm/core/distiller.py").read_text(encoding="utf-8")
-    assert 'PROMPT_VERSION = "dsh-2026-11-10"' in distiller
+    assert 'PROMPT_VERSION = "dsh-2026-12-17"' in distiller
     assert "OPTIONAL_SECTIONS" in distiller
     assert "    + PLAYBOOK_PROMPT\n)" in distiller
 
@@ -518,6 +606,16 @@ def test_apply_makes_every_edit_and_is_idempotent(tmp_path: Path) -> None:
     assert "trace_messages=trace_messages,\n        request_id=request_id,\n    )" in memory_write
     assert "emission_eligible(trace_messages)" in memory_write
     assert "outcome, outcome_source = infer_outcome(trace_messages)" in memory_write
+    # 2026-12-17 quality gate: imported and applied on the write path
+    assert "playbook_quality_errors" in memory_write
+    assert "quality_errors = playbook_quality_errors(playbook)" in memory_write
+    assert "if quality_errors:" in memory_write
+    # 2026-12-18 project provenance: the current helper carries the summary
+    # project extraction (helper import, call and metadata key)
+    assert "project_from_memory_index," in memory_write
+    assert "project = project_from_memory_index(body)" in memory_write
+    assert "if project:" in memory_write
+    assert 'args["metadata"]["project"] = project' in memory_write
 
     routes = (root / "src/pcai_llm/api/routes_distill.py").read_text(encoding="utf-8")
     assert routes.count('trace_messages=conv.get("messages") or [],') == 2
@@ -528,7 +626,7 @@ def test_apply_makes_every_edit_and_is_idempotent(tmp_path: Path) -> None:
     )  # the shim stays unwired (the docstring may name the parameter)
 
     pin = (root / "tests/test_distiller.py").read_text(encoding="utf-8")
-    assert 'assert dist_mod.PROMPT_VERSION == "dsh-2026-11-10"' in pin
+    assert 'assert dist_mod.PROMPT_VERSION == "dsh-2026-12-17"' in pin
 
     # snapshot + second apply must not change a byte
     hashes_before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
@@ -543,6 +641,10 @@ def test_check_reports_pending_then_applied_and_exits_zero(tmp_path: Path, capsy
     assert patcher.main(["--check", "--root", str(root)]) == 0
     first = capsys.readouterr().out
     assert "would apply 11 edit(s)" in first
+    # the fixture is an OLDER target (no overlay block): edit 5 is an INSERT of
+    # the CURRENT helper (project_from_memory_index + metadata["project"]), not
+    # a refresh of a pre-2026-12-18 block
+    assert "would insert _overlay_emit_playbook before build_add_memory_arguments" in first
     for target in ("distiller.py", "memory_write.py", "playbook.py", "test_distiller.py"):
         assert target in first
 
@@ -584,6 +686,107 @@ def test_apply_refreshes_a_drifted_sentinel_block(tmp_path: Path) -> None:
     restored = memory_write.read_text(encoding="utf-8")
     assert "hand-edited comment" not in restored
     assert "the section was the whole document" in restored
+
+
+def test_current_helper_is_applied_and_a_pre_project_block_is_refreshed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """2026-12-18 project provenance: the embedded overlay block is kept
+    byte-identical to the live gateway helper. On a tree already carrying the
+    current helper --check reports NOTHING to apply (exit 0); an older
+    pre-project block is ONE update that --apply refreshes to the current
+    helper (helper import + project_from_memory_index call + metadata['project'])."""
+    root = _fresh_tree(tmp_path)
+    assert patcher.main(["--apply", "--root", str(root)]) == 0
+    capsys.readouterr()
+
+    # (a) current helper (the project-aware block): nothing to apply
+    assert patcher.main(["--check", "--root", str(root)]) == 0
+    out = capsys.readouterr().out
+    assert "already applied - nothing to do" in out
+    assert "would apply" not in out
+    assert "5. add write-memory helper block" in out and "applied" in out
+    assert "sentinel block already present and identical" in out
+
+    # (b) an OLDER target: the pre-project helper (no project extraction)
+    memory_write = root / "src/pcai_llm/core/memory_write.py"
+    current = memory_write.read_text(encoding="utf-8")
+    old_block = patcher.MEMORY_WRITE_BLOCK
+    for lines in (
+        [
+            "",
+            "    PROJECT PROVENANCE (2026-12-18): the summary's [MEMORY INDEX | project:",
+            '    <slug>] header is read and its slug written to metadata["project"] when',
+            "    present. Optional: an absent or malformed header leaves the key out and",
+            "    never blocks or alters the playbook write.",
+        ],
+        ["            project_from_memory_index,"],
+        [
+            "        # Project provenance (2026-12-18): copied from the summary's",
+            "        # [MEMORY INDEX | project: <slug>] header when present. Optional: an",
+            "        # absent/malformed header leaves the metadata key out and never blocks",
+            "        # the write.",
+            "        project = project_from_memory_index(body)",
+        ],
+        ["        if project:", '            args["metadata"]["project"] = project'],
+    ):
+        fragment = chr(10).join(lines) + chr(10)
+        assert fragment in old_block, fragment
+        old_block = old_block.replace(fragment, "", 1)
+    assert "project_from_memory_index" not in old_block
+    assert patcher.MEMORY_WRITE_BLOCK in current
+    memory_write.write_text(current.replace(patcher.MEMORY_WRITE_BLOCK, old_block, 1), encoding="utf-8")
+    before = memory_write.read_bytes()
+    assert patcher.main(["--check", "--root", str(root)]) == 0
+    drifted = capsys.readouterr().out
+    assert "would apply 1 edit(s)" in drifted
+    assert "sentinel block drifted - will refresh" in drifted
+    assert memory_write.read_bytes() == before, "--check must not write"
+
+    assert patcher.main(["--apply", "--root", str(root)]) == 0
+    capsys.readouterr()
+    refreshed = memory_write.read_text(encoding="utf-8")
+    assert patcher.MEMORY_WRITE_BLOCK in refreshed
+    assert "project_from_memory_index," in refreshed
+    assert "project = project_from_memory_index(body)" in refreshed
+    assert 'args["metadata"]["project"] = project' in refreshed
+    assert patcher.main(["--check", "--root", str(root)]) == 0
+    done = capsys.readouterr().out
+    assert "already applied - nothing to do" in done
+    assert "would apply" not in done
+
+
+def test_apply_upgrades_a_previous_overlay_bump(tmp_path: Path) -> None:
+    """A gateway already patched by the previous overlay (dsh-2026-11-10) is
+    upgraded by this patcher instead of being reported broken: edit 2 and the
+    pin edit know the prior overlay bump, and the second apply is a no-op."""
+    root = _fresh_tree(tmp_path)
+    distiller_path = root / "src/pcai_llm/core/distiller.py"
+    pin_path = root / "tests/test_distiller.py"
+    distiller_path.write_text(
+        distiller_path.read_text(encoding="utf-8").replace(
+            'PROMPT_VERSION = "dsh-2026-10-09"',
+            'PROMPT_VERSION = "dsh-2026-11-10"  # playbook overlay bump',
+        ),
+        encoding="utf-8",
+    )
+    pin_path.write_text(
+        pin_path.read_text(encoding="utf-8").replace(
+            'assert dist_mod.PROMPT_VERSION == "dsh-2026-10-09"',
+            'assert dist_mod.PROMPT_VERSION == "dsh-2026-11-10"  # playbook overlay bump',
+        ),
+        encoding="utf-8",
+    )
+    assert patcher.main(["--apply", "--root", str(root)]) == 0
+    distiller = distiller_path.read_text(encoding="utf-8")
+    assert 'PROMPT_VERSION = "dsh-2026-12-17"' in distiller
+    assert 'PROMPT_VERSION = "dsh-2026-11-10"' not in distiller
+    pin = pin_path.read_text(encoding="utf-8")
+    assert 'assert dist_mod.PROMPT_VERSION == "dsh-2026-12-17"' in pin
+    before = {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
+    assert patcher.main(["--apply", "--root", str(root)]) == 0
+    after = {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
+    assert before == after
 
 
 def test_patcher_cli_subprocess(tmp_path: Path) -> None:
@@ -640,7 +843,7 @@ def _fake_mcp(fail_kinds: frozenset[str] = frozenset()) -> tuple[list[dict[str, 
 def test_patched_distiller_constants_and_completeness(patched_root: Path) -> None:
     from pcai_llm.core import distiller as dist
 
-    assert dist.PROMPT_VERSION == pb.PROMPT_VERSION_BUMP == "dsh-2026-11-10"
+    assert dist.PROMPT_VERSION == pb.PROMPT_VERSION_BUMP == "dsh-2026-12-17"
     assert dist.OPTIONAL_SECTIONS == pb.OPTIONAL_SECTIONS
     assert dist.DISTILL_SYSTEM_PROMPT.endswith(pb.PLAYBOOK_PROMPT)
     # the contract's confirmation: an optional Playbook section does not
@@ -720,6 +923,56 @@ def test_playbook_write_refusal_also_never_fails_the_summary(patched_root: Path)
     ok, _ = asyncio.run(mw.write_memory(None, refusing, _summary_doc(json.dumps(_VALID)), session_id="s"))
     assert ok is True
     assert len(calls) == 2
+
+
+def test_quality_gate_omits_a_weak_playbook_from_the_write_path(patched_root: Path) -> None:
+    """A shape-valid but weak playbook (generic signature, 2 steps, placeholders)
+    is NOT written: the section is still stripped from the summary and only the
+    summary write happens."""
+    from pcai_llm.core import memory_write as mw
+
+    calls, mcp = _fake_mcp()
+    doc = _summary_doc(json.dumps(_WEAK))
+    ok, _ = asyncio.run(mw.write_memory(None, mcp, doc, session_id="s"))
+    assert ok is True
+    assert len(calls) == 1
+    assert calls[0]["metadata"]["kind"] == "project-summary"
+    assert "## Playbook" not in calls[0]["text"]
+    assert calls[0]["text"] == pb.strip_playbook_section(doc)
+
+
+def test_quality_gate_omits_a_weak_playbook_even_with_a_clean_trace(patched_root: Path) -> None:
+    """The structural gate and the quality gate are independent: a clean 4-call
+    session cannot emit a weak procedure."""
+    from pcai_llm.core import memory_write as mw
+
+    calls, mcp = _fake_mcp()
+    ok, _ = asyncio.run(
+        mw.write_memory(
+            None, mcp, _summary_doc(json.dumps(_WEAK)), session_id="s", trace_messages=_canonical_session(4)
+        )
+    )
+    assert ok is True
+    assert len(calls) == 1
+    assert calls[0]["metadata"]["kind"] == "project-summary"
+
+
+def test_a_good_playbook_still_writes_with_the_bumped_prompt_version(patched_root: Path) -> None:
+    from pcai_llm.core import memory_write as mw
+
+    calls, mcp = _fake_mcp()
+    ok, _ = asyncio.run(
+        mw.write_memory(
+            None, mcp, _summary_doc(json.dumps(_VALID)), session_id="s", trace_messages=_canonical_session(4)
+        )
+    )
+    assert ok is True
+    assert len(calls) == 2
+    playbook_call = next(c for c in calls if c["metadata"]["kind"] == "playbook")
+    assert playbook_call["metadata"]["prompt_version"] == "dsh-2026-12-17"
+    summary = next(c for c in calls if c["metadata"]["kind"] == "project-summary")
+    assert summary["metadata"]["prompt_version"] == "dsh-2026-12-17"
+    assert "## Playbook" not in summary["text"]
 
 
 def test_invalid_playbook_is_stripped_and_not_written(patched_root: Path) -> None:
@@ -1123,3 +1376,200 @@ def test_edit_4_still_appends_when_the_prompt_is_unpatched() -> None:
     assert edit.status == "pending"
     assert new_text is not None and new_text != text
     assert "    + PLAYBOOK_PROMPT\n)" in new_text
+
+
+# -- READ half: shared-playbook provenance (scope/dataset) is ignored ---------
+# RAG's shared-playbook wave adds playbook_dataset / scopes to the recall
+# envelope and scope / dataset / author_identity to each record. The gateway
+# parser must ignore the extras: same parsed record, same rendered block, same
+# scoring handles. (The gateway-side scoring path is covered by
+# tests/test_playbook_shared_compat.py in PCAI_LLM.)
+
+_SHARED_ID = "0f7d3c1a-1111-4222-8333-444455556666"
+
+
+def _shared_recall_row(**overrides: Any) -> dict[str, Any]:
+    row: dict[str, Any] = {
+        "memory_id": _SHARED_ID,
+        "playbook_key": "k-shared",
+        "task_signature": "recover a stuck pod finalizer",
+        "applies_when": ["deletionTimestamp set"],
+        "steps": ["check the pod finalizers and deletionTimestamp", "clear the blocking finalizer"],
+        "failure_modes": ["assumed RBAC"],
+        "success_count": 6,
+        "fail_count": 1,
+        "scope": "shared",
+        "dataset": "team-playbooks",
+        "author_identity": "andrew",
+    }
+    row.update(overrides)
+    return row
+
+
+def _shared_recall_envelope(rows: list[dict[str, Any]], **extra: Any) -> str:
+    payload: dict[str, Any] = {
+        "dataset": "team-memory",
+        "playbook_dataset": "team-playbooks",
+        "scopes": [
+            {"scope": "personal", "dataset": "team-memory"},
+            {"scope": "shared", "dataset": "team-playbooks"},
+        ],
+        "task": "recover a stuck pod finalizer",
+        "count": len(rows),
+        "records": rows,
+    }
+    payload.update(extra)
+    return json.dumps(payload)
+
+
+class _StaticRecall:
+    """Stub recall client returning a fixed envelope (read-half tests)."""
+
+    def __init__(self, answer: str) -> None:
+        self.answer = answer
+
+    async def __call__(self, task: str, k: int) -> str:
+        return self.answer
+
+
+def test_parse_and_render_ignore_shared_scope_and_dataset_extras() -> None:
+    row = _shared_recall_row()
+    plain = {k: v for k, v in row.items() if k not in ("scope", "dataset", "author_identity")}
+    with_extras = pb.parse_recall_records(_shared_recall_envelope([row]))
+    without = pb.parse_recall_records(_shared_recall_envelope([plain]))
+    assert with_extras == without
+    assert with_extras[0]["memory_id"] == _SHARED_ID
+    assert "scope" not in with_extras[0] and "dataset" not in with_extras[0]
+    assert pb.playbook_success_rate(row) == 7 / 9
+    block = pb.render_playbook_block(with_extras)
+    assert block == pb.render_playbook_block(without)
+    assert "| id: " + _SHARED_ID in block
+    assert pb.extract_playbook_ids(block) == [_SHARED_ID]
+
+
+def test_shared_records_are_matched_and_injected_with_the_same_id() -> None:
+    row = _shared_recall_row()
+    raw = _shared_recall_envelope([row])
+    records = pb.parse_recall_records(raw)
+    assert pb.records_matching("recover a stuck pod finalizer", records) == records
+    ids: list[str] = []
+    outcomes: list[str] = []
+    block = asyncio.run(
+        pb.recall_playbook_block(
+            "recover a stuck pod finalizer",
+            recall=_StaticRecall(raw),
+            require_match=True,
+            ids_out=ids,
+            on_outcome=outcomes.append,
+        )
+    )
+    assert outcomes == [pb.INJECTION_INJECTED]
+    assert "check the pod finalizers" in block
+    assert ids == [_SHARED_ID]
+
+
+def test_only_shared_scope_resolving_still_parses_and_renders() -> None:
+    raw = _shared_recall_envelope([_shared_recall_row()], dataset=None)
+    ids: list[str] = []
+    block = asyncio.run(
+        pb.recall_playbook_block(
+            "recover a stuck pod finalizer", recall=_StaticRecall(raw), require_match=True, ids_out=ids
+        )
+    )
+    assert "check the pod finalizers" in block
+    assert ids == [_SHARED_ID]
+
+
+# -- READ half: inherited-evidence provenance (P1-2, 2026-12-17) -------------
+# A superseding playbook (same playbook_key + steps fingerprint) inherits the
+# prior record's counters; RAG stamps evidence_inherited (plus
+# inherited_text_changed when the text was rewritten). The rendered TASK line
+# must show it so own evidence is distinguishable from inherited evidence,
+# while normal records stay byte-identical and the "| id:" handle stays the
+# last field on a fresh line.
+
+
+def _inherited_recall_envelope(**overrides: Any) -> str:
+    """Recall envelope around the read-half record with provenance overrides."""
+    row: dict[str, Any] = {
+        "memory_id": _PB_ID,
+        "playbook_key": "k-inherited",
+        "task_signature": "recover a stuck pod finalizer",
+        "applies_when": ["deletionTimestamp set"],
+        "steps": ["check the pod finalizers and deletionTimestamp", "clear the blocking finalizer"],
+        "failure_modes": ["assumed RBAC"],
+        "success_count": 6,
+        "fail_count": 1,
+    }
+    row.update(overrides)
+    return json.dumps({"records": [row]})
+
+
+def test_normal_record_block_is_byte_identical_with_no_provenance_marker() -> None:
+    normal = pb.render_playbook_block(pb.parse_recall_records(_inherited_recall_envelope()))
+    assert "[inherited" not in normal
+    for provenance in (
+        {"evidence_inherited": False, "inherited_text_changed": False},
+        {"evidence_inherited": "junk"},
+        {"evidence_inherited": None, "inherited_text_changed": None},
+        {"inherited_text_changed": True},
+    ):
+        assert pb.render_playbook_block(pb.parse_recall_records(_inherited_recall_envelope(**provenance))) == normal
+
+
+def test_inherited_evidence_record_is_marked_on_the_task_line() -> None:
+    records = pb.parse_recall_records(_inherited_recall_envelope(evidence_inherited=True))
+    assert records[0]["evidence_inherited"] is True
+    assert records[0]["inherited_text_changed"] is False
+    block = pb.render_playbook_block(records)
+    line = block.splitlines()[2]
+    assert line == "- TASK: recover a stuck pod finalizer [6 ok / 1 failed] [inherited evidence] | id: " + _PB_ID
+    assert line.endswith("| id: " + _PB_ID)
+    assert pb.extract_playbook_ids(block) == [_PB_ID]
+
+
+def test_inherited_text_changed_record_is_marked_and_keeps_the_handle_extractable() -> None:
+    records = pb.parse_recall_records(_inherited_recall_envelope(evidence_inherited=True, inherited_text_changed=True))
+    assert records[0]["evidence_inherited"] is True
+    assert records[0]["inherited_text_changed"] is True
+    block = pb.render_playbook_block(records)
+    line = block.splitlines()[2]
+    assert line == (
+        "- TASK: recover a stuck pod finalizer [6 ok / 1 failed] [inherited evidence; text changed] | id: " + _PB_ID
+    )
+    assert "[inherited evidence]" not in line
+    assert line.endswith("| id: " + _PB_ID)
+    assert pb.extract_playbook_ids(block) == [_PB_ID]
+
+
+def test_inherited_provenance_fields_are_bounded_bools() -> None:
+    absent = pb.parse_recall_records(_inherited_recall_envelope())[0]
+    assert absent["evidence_inherited"] is False
+    assert absent["inherited_text_changed"] is False
+    for raw, expected in (
+        (True, True),
+        ("true", True),
+        ("1", True),
+        (1, True),
+        ("false", False),
+        ("junk", False),
+        (None, False),
+        ([], False),
+    ):
+        record = pb.parse_recall_records(
+            _inherited_recall_envelope(evidence_inherited=raw, inherited_text_changed=raw)
+        )[0]
+        assert record["evidence_inherited"] is expected, raw
+        assert record["inherited_text_changed"] is expected, raw
+        assert type(record["evidence_inherited"]) is bool
+
+
+def test_inherited_marker_on_stale_withheld_record_still_withholds_steps() -> None:
+    now = datetime.fromisoformat("2026-01-11T00:00:00+00:00").timestamp()
+    raw = _inherited_recall_envelope(evidence_inherited=True, memory_ts="2026-01-01T00:00:00+00:00")
+    records = pb.parse_recall_records(raw, stale_after_days=1, now=now)
+    block = pb.render_playbook_block(records)
+    assert "[inherited evidence]" in block
+    assert "[stale]" in block
+    assert "check the pod finalizers" not in block
+    assert pb.extract_playbook_ids(block) == []

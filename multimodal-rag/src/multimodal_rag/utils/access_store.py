@@ -29,6 +29,10 @@ Configuration:
   Re-read per call (rotation without restart).
 * ``RAG_MEMORY_DEFAULT`` — deployment-wide fallback memory dataset (used when
   the caller has no memory binding; admin/single-user convenience).
+* ``RAG_PLAYBOOKS_ENABLED`` — shared-playbooks feature flag (default ON;
+  explicit ``0``/``false``/``no``/``off`` disables it).
+* ``RAG_PLAYBOOK_DEFAULT`` — deployment-wide default playbook dataset; the
+  caller passes it as the fallback of :func:`playbook_dataset_for`.
 
 Effective access (``dataset_allowed``):
   admins / no-registry / store-off  → operator behaviour, byte-identical
@@ -75,6 +79,10 @@ def _cross_process_lock(lock_path: Path):
 STORE_ENV = "RAG_ACCESS_STORE"
 DENY_ENV = "RAG_ACCESS_DENY_SELECT"
 MEMORY_DEFAULT_ENV = "RAG_MEMORY_DEFAULT"
+#: Shared playbooks (Feature A): deployment-wide opt-out (default ON) and the
+#: default playbook dataset read by the callers as the resolution fallback.
+PLAYBOOKS_ENABLED_ENV = "RAG_PLAYBOOKS_ENABLED"
+PLAYBOOK_DEFAULT_ENV = "RAG_PLAYBOOK_DEFAULT"
 
 # Reserved directory names under DATA_PATH — a dataset directory can never
 # start with "." so an identity file can never collide with a dataset dir;
@@ -148,6 +156,7 @@ def _load(identity: str) -> dict:
         doc = {}
     doc.setdefault("datasets", {})
     doc.setdefault("memory_dataset", "")
+    doc.setdefault("playbook_dataset", "")
     doc.setdefault("excluded", [])
     if not isinstance(doc.get("datasets"), dict):
         doc["datasets"] = {}
@@ -189,6 +198,7 @@ def _mutate(identity: str, fn: Callable[[dict], bool]) -> dict:
             doc = {}
         doc.setdefault("datasets", {})
         doc.setdefault("memory_dataset", "")
+        doc.setdefault("playbook_dataset", "")
         doc.setdefault("excluded", [])
         if not isinstance(doc.get("datasets"), dict):
             doc["datasets"] = {}
@@ -658,17 +668,155 @@ def _set_memory(doc: dict, name: str) -> bool:
     return True
 
 
+# ---------------------------------------------------------------------------
+# Shared playbooks (Feature A) - the second per-identity binding
+# ---------------------------------------------------------------------------
+#
+# Personal long-term memory (the ★ binding above) keeps summaries/facts and
+# historical personal playbooks.  The PLAYBOOK binding names the store where
+# NEW playbooks live and from which shared playbooks are recalled.  It is
+# optional: absent/empty means "follow the deployment default"
+# (``RAG_PLAYBOOK_DEFAULT``), and because an explicit binding may point at the
+# caller's own memory dataset, binding your ★ store is how you opt out of
+# sharing (playbooks then stay personal).  There is no separate on/off switch:
+# the deployment feature flag is ``RAG_PLAYBOOKS_ENABLED`` (default ON).
+
+
+def playbooks_enabled() -> bool:
+    """True while the shared-playbooks feature is on (default ON).
+
+    Read PER CALL (flip without a restart).  The code default is ON because
+    the feature is optional-but-on; only an explicit ``0``/``false``/``no``/
+    ``off`` disables it (a typo falls back to the default, like the other
+    permissive boolean knobs in this module).
+    """
+    raw = os.environ.get(PLAYBOOKS_ENABLED_ENV, "").strip().lower()
+    return raw not in ("0", "false", "no", "off")
+
+
+def playbook_default() -> str | None:
+    """The deployment-wide default playbook dataset (stripped env, or None).
+
+    Read PER CALL.  The module never applies it itself: the servers pass it as
+    the ``fallback`` argument of :func:`playbook_dataset_for`, so resolution
+    order lives in one place per surface (the same pattern as
+    ``RAG_MEMORY_DEFAULT`` and :func:`memory_dataset_for`).
+    """
+    raw = os.environ.get(PLAYBOOK_DEFAULT_ENV, "").strip()
+    return raw or None
+
+
+def playbook_binding_for(identity: Any | None) -> str:
+    """The identity's STORED explicit playbook binding, or "".
+
+    Admin identities, the identity-less single-user default and a disabled
+    access store have no per-identity binding (same semantics as the memory
+    helpers): the caller follows the deployment default.  An empty string
+    means "no explicit binding" — distinct from a stored name that has since
+    become inaccessible (see :func:`playbook_dataset_for`).
+    """
+    if identity is None or not store_enabled() or getattr(identity, "is_admin", False):
+        return ""
+    return str(_load(identity.client_id).get("playbook_dataset") or "")
+
+
+def playbook_dataset_for(identity: Any | None, fallback: str | None = None) -> str | None:
+    """The identity's effective playbook dataset, or *fallback* when unbound.
+
+    Resolution mirrors :func:`memory_dataset_for`:
+
+      * feature disabled (``RAG_PLAYBOOKS_ENABLED`` off) -> None (no shared
+        playbook store exists while the feature is off, even for admins);
+      * admin / identity None / access store off -> *fallback* (the caller's
+        deployment default; accessibility of the fallback is checked by the
+        caller — see :func:`dataset_allowed`);
+      * per-user key -> the stored explicit binding when it is still
+        ACCESSIBLE (fail-soft: a binding to a dataset the key can no longer
+        reach — ACL shrunk, selection removed, dataset deleted — falls through
+        to *fallback*), else *fallback* (which may be None).
+
+    *fallback* is returned as given (it may be an inaccessible default); the
+    MCP resolver and the REST ``playbook_effective`` helper both apply the
+    "if allowed for this caller" check on the returned name, so a caller can
+    never be shown a playbook dataset it cannot read.
+    """
+    if not playbooks_enabled():
+        return None
+    if identity is None or not store_enabled() or getattr(identity, "is_admin", False):
+        return fallback
+    bound = str(_load(identity.client_id).get("playbook_dataset") or "")
+    if not bound:
+        return fallback
+    if not dataset_allowed(identity, bound):
+        return fallback
+    return bound
+
+
+def set_playbook_dataset(identity: Any | None, dataset_name: str | None) -> str | None:
+    """Bind/unbind the identity's playbook dataset (the /access page's 📘).
+
+    Mirrors :func:`set_memory_dataset` with two deliberate differences:
+
+      * the shared-playbooks feature must be ON (``RAG_PLAYBOOKS_ENABLED``):
+        both binding and clearing are refused while it is disabled, so the
+        REST endpoint maps every refusal to one 409;
+      * setting a name requires it to be ACCESSIBLE and normally WRITABLE, but
+        the deployment default (``RAG_PLAYBOOK_DEFAULT``) is bindable by any
+        caller that can READ it — the narrow shared-playbook allowance lets a
+        read-only caller score/emit into the team store.
+
+    Clearing (None / empty) always works once the feature is on and carries no
+    accessibility requirement.  Returns the stored explicit binding, or None.
+    """
+    if identity is None or getattr(identity, "is_admin", False):
+        raise SelectionDenied("Playbook binding is available for per-user API keys.")
+    if not store_enabled():
+        raise SelectionDenied("Playbook binding is not enabled on this deployment (RAG_ACCESS_STORE).")
+    if not playbooks_enabled():
+        raise SelectionDenied("Shared playbooks are not enabled on this deployment (RAG_PLAYBOOKS_ENABLED).")
+    name = str(dataset_name).strip() if dataset_name else ""
+    if name:
+        from multimodal_rag.utils.clients_registry import DatasetAccessDenied
+
+        if not dataset_allowed(identity, name):
+            raise SelectionDenied(f"Dataset '{name}' is not accessible to this key — select it first.")
+        if name != playbook_default():
+            try:
+                require_dataset_write(identity, name)
+            except DatasetAccessDenied:
+                raise SelectionDenied(
+                    f"Dataset '{name}' is read-only for your key (D26) — bind a dataset you can write, "
+                    "or the deployment playbook default."
+                )
+    doc = _mutate(identity.client_id, lambda d: _set_playbook(d, name))
+    return str(doc.get("playbook_dataset") or "") or None
+
+
+def _set_playbook(doc: dict, name: str) -> bool:
+    if doc.get("playbook_dataset") == name:
+        return False
+    doc["playbook_dataset"] = name
+    return True
+
+
 def stats(identity: Any | None) -> dict:
     """A small summary for the page/status (never includes passwords)."""
     if identity is None or not store_enabled():
-        return {"enabled": store_enabled(), "selections": 0, "memory_dataset": None}
+        return {
+            "enabled": store_enabled(),
+            "selections": 0,
+            "memory_dataset": None,
+            "playbook_dataset": None,
+        }
     doc = _load(identity.client_id)
     sels = doc.get("datasets", {})
     mem = str(doc.get("memory_dataset") or "")
+    pb = str(doc.get("playbook_dataset") or "")
     return {
         "enabled": True,
         "selections": len(sels),
         "memory_dataset": mem or None,
+        "playbook_dataset": pb or None,
         "with_password": sum(1 for e in sels.values() if isinstance(e, dict) and e.get("password")),
     }
 

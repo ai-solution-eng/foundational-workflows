@@ -35,7 +35,7 @@ replicaCount: 4
 
 image:
   repository: ghcr.io/ai-solution-eng/multimodal-rag-mcp
-  tag: v6.7.0
+  tag: v7.1.0
   pullPolicy: IfNotPresent
 
 qdrant:
@@ -226,6 +226,12 @@ security:
   accessStore: true
   accessSelfMint: true
   memoryDefault: ''
+  # Shared playbooks (team procedural memory) — ON by default; playbook writes
+  # use the playbook dataset when one resolves and recall merges both scopes.
+  playbooksEnabled: true
+  # Deployment-wide default shared playbook dataset (e.g. team-playbooks);
+  # empty = no shared default. Callers without a personal binding use it.
+  playbookDefault: 'team-playbooks'
 
   oidc:
     enabled: true

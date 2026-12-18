@@ -2796,21 +2796,61 @@ def _require_select_identity() -> Any:
     return identity
 
 
+def _playbook_state(identity: Any) -> "tuple[bool, str | None, str | None]":
+    """(feature_on, deployment default, EFFECTIVE playbook dataset) for *identity*.
+
+    One definition shared by ``GET /api/access/selections`` and the
+    ``POST /api/access/playbook-dataset`` response so the two can never
+    disagree about what the page should show:
+
+      * ``feature_on`` — ``RAG_PLAYBOOKS_ENABLED`` (default ON);
+      * ``default`` — ``RAG_PLAYBOOK_DEFAULT`` (None when unset);
+      * ``effective`` — the dataset the MCP playbook tools resolve for this
+        caller: the accessible explicit binding, else the deployment default
+        when the caller can reach it; None when the feature is off or nothing
+        resolves.  Mirrors the MCP rule "explicit binding (if accessible) →
+        deployment default (if allowed for this caller)" — an inaccessible
+        default is NOT advertised as effective.
+    """
+    feature_on = bool(_access_store.playbooks_enabled())
+    default = _access_store.playbook_default()
+    if not feature_on:
+        return False, default, None
+    effective = _access_store.playbook_dataset_for(identity, None)
+    if not effective and default and _access_store.dataset_allowed(identity, default):
+        effective = default
+    return True, default, effective
+
+
 @app.get("/api/access/selections")
 async def api_access_selections(request: Request):
     """The caller's selection state (D16) — per-identity, password-free.
 
     Returns ``{"enabled", "selections": {name: {selected_at, source,
-    has_password}}, "memory_dataset"}`` for the presented key.  Selection
-    passwords are NEVER returned — only whether one is saved.
+    has_password}}, "memory_dataset", "playbooks_enabled", "playbook_default",
+    "playbook_dataset", "playbook_effective"}`` for the presented key.
+    Selection passwords are NEVER returned — only whether one is saved.
+
+    Shared playbooks (Feature A): ``playbooks_enabled`` is the deployment
+    feature flag, ``playbook_default`` the deployment-wide default playbook
+    dataset (null when unset), ``playbook_dataset`` the caller's STORED
+    explicit binding (null when none; per-user keys only), and
+    ``playbook_effective`` the dataset MCP playbook tools actually resolve
+    (binding when accessible, else the default; null when the feature is off
+    or nothing resolves).  These four fields are reported even when the access
+    store is off — the feature flag is independent of ``RAG_ACCESS_STORE`` —
+    and an older server that predates them simply omits them; the /access page
+    treats absent fields as "feature off".
     """
     identity = _clients_registry.current_identity()
     enabled = _access_store.store_enabled()
     sels: dict[str, dict[str, Any]] = {}
     memory = None
+    playbook_dataset = None
     if enabled and identity is not None and not identity.is_admin:
         st = _access_store.stats(identity)
         memory = st.get("memory_dataset")
+        playbook_dataset = st.get("playbook_dataset")
         for name in sorted(_access_store.selections_for(identity)):
             entry = _access_store.selection_entry(identity, name) or {}
             sels[name] = {
@@ -2818,7 +2858,16 @@ async def api_access_selections(request: Request):
                 "source": entry.get("source"),
                 "has_password": bool(entry.get("password")),
             }
-    return {"enabled": enabled, "selections": sels, "memory_dataset": memory}
+    playbooks_on, playbook_default, playbook_effective = _playbook_state(identity)
+    return {
+        "enabled": enabled,
+        "selections": sels,
+        "memory_dataset": memory,
+        "playbooks_enabled": playbooks_on,
+        "playbook_default": playbook_default,
+        "playbook_dataset": playbook_dataset,
+        "playbook_effective": playbook_effective,
+    }
 
 
 @app.post("/api/datasets/{name}/select")
@@ -2960,6 +3009,52 @@ async def api_set_memory_dataset(request: Request, body: dict[str, Any] = Body(d
     if bound:
         return {"status": "ok", "message": f"Memory dataset bound: '{bound}'.", "memory_dataset": bound}
     return {"status": "ok", "message": "Memory dataset binding cleared.", "memory_dataset": None}
+
+
+@app.post("/api/access/playbook-dataset")
+async def api_set_playbook_dataset(request: Request, body: dict[str, Any] = Body(default=None)):
+    """Bind YOUR shared-playbook dataset (the /access page's 📘, server-side).
+
+    Request body (optional)::
+
+        {"dataset": "team-playbooks"}   # omit the field / empty string to clear
+
+    The explicit binding names the store where YOUR new playbooks are written
+    and from which shared playbooks are recalled.  Clearing (or no body) drops
+    the explicit binding so the caller follows the deployment-wide default
+    (``RAG_PLAYBOOK_DEFAULT``) again — the page's "use deployment default".
+
+    Same per-user-key guard as the memory binding (``_require_select_identity``:
+    409 for admin keys / store-off deployments); every other refusal from
+    ``access_store.set_playbook_dataset`` (``SelectionDenied`` — inaccessible
+    dataset, read-only dataset other than the deployment default, or the
+    shared-playbooks feature disabled) maps to 409 with its caller-safe
+    message.  The deployment default itself is bindable by any caller that can
+    READ it (the narrow shared-playbook allowance) — it need not be writable.
+
+    Returns ``{status, message, playbook_dataset, playbook_effective}``:
+    the stored explicit binding (null after a clear) and the dataset MCP
+    playbook tools resolve for this caller right now.
+    """
+    identity = _require_select_identity()
+    name = (body or {}).get("dataset") if isinstance(body, dict) else None
+    try:
+        bound = _access_store.set_playbook_dataset(identity, name)
+    except _access_store.SelectionDenied as exc:
+        raise HTTPException(409, str(exc))
+    _on, _playbook_default, effective = _playbook_state(identity)
+    if bound:
+        message = f"Playbook dataset bound: '{bound}'."
+    elif effective:
+        message = f"Playbook dataset binding cleared — following the deployment default ('{effective}')."
+    else:
+        message = "Playbook dataset binding cleared."
+    return {
+        "status": "ok",
+        "message": message,
+        "playbook_dataset": bound,
+        "playbook_effective": effective,
+    }
 
 
 # ---------------------------------------------------------------------------

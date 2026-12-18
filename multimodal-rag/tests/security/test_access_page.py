@@ -18,7 +18,11 @@ Run::
 
 import asyncio
 import os
+import re
+import shutil
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -328,3 +332,321 @@ def test_mcp_no_expiry_entry_is_readable_via_is_unlocked(monkeypatch):
             mcp._client_id_ctx.reset(token)
     finally:
         mcp._unlocked.clear()
+
+# ---------------------------------------------------------------------------
+# Feature A — shared-playbook binding UI: 📘 per-row control + status line
+# ---------------------------------------------------------------------------
+# The /access page mirrors the ★ memory binding for the shared-playbook
+# dataset (DESIGN.md): a per-row binding control (active 📘 / inactive ▷),
+# a status line showing the effective dataset / deployment default, a
+# "Use deployment default" clear button, and graceful degradation when the
+# feature is off or the server predates the fields.  These tests pin the
+# template wiring, run the page's script blocks through node --check, and
+# execute the actual playbook-binding functions + renderRow in Node against
+# stub state/DOM/API (same style as tests/full_pipeline/test_folder_upload_ui.py).
+
+_PLAYBOOK_UI_START = "// Shared-playbook binding (Feature A; server-side per-key, mirrors the ★)"
+_PLAYBOOK_UI_END = "// Admin panel: per-user key minting + grants (admin key only, D17)."
+_ROW_RENDER_START = "function renderRow(d) {"
+_ROW_RENDER_END = "function renderList() {"
+
+
+def _access_page_html() -> str:
+    return asyncio.run(api.access())
+
+
+def test_access_page_ships_the_playbook_binding_controls():
+    """Template smoke: the playbook status line, clear button and per-row
+    control ship; the existing ★ memory-binding UI is kept intact."""
+    page = _access_page_html()
+    for required in (
+        'id="playbook-hint"',
+        'id="playbook-status"',
+        'id="playbook-clear-btn"',
+        "clearPlaybookBinding()",
+        "togglePlaybook(this)",
+        "renderPlaybookHint()",
+        "applyPlaybookSelectionState(sel)",
+        "playbookBindingOn()",
+        "/api/access/playbook-dataset",
+        "playbooks_enabled",
+        "playbook_default",
+        "playbook_dataset",
+        "playbook_effective",
+        "📘",
+        "▷",
+    ):
+        assert required in page, f"access page must contain {required!r}"
+    # The pre-existing memory star / binding endpoint / hint are untouched.
+    for existing in ("toggleStar(this)", "/api/access/memory-dataset", "Use as memory dataset"):
+        assert existing in page, f"existing memory-binding UI lost {existing!r}"
+    # The playbook binding is server-side only: no localStorage key for it.
+    assert "rag-playbook" not in page
+
+
+def test_access_page_script_blocks_parse_with_node():
+    """Every inline script block of /access is syntactically valid JS."""
+    node = shutil.which("node")
+    if node is None:
+        print("  (node not available — skipping the JS syntax check)")
+        return
+    scripts = re.findall(r"<script>(.*?)</script>", _access_page_html(), re.DOTALL)
+    assert scripts, "the access page must carry its inline script"
+    workdir = Path(tempfile.mkdtemp(prefix="access-js-"))
+    try:
+        for i, script in enumerate(scripts):
+            tmp = workdir / f"script-{i}.js"
+            tmp.write_text(script, encoding="utf-8")
+            proc = subprocess.run([node, "--check", str(tmp)], capture_output=True, text=True, timeout=30)
+            assert proc.returncode == 0, f"script block {i} is not valid JS: {proc.stderr}"
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+_PLAYBOOK_UI_HARNESS = r"""'use strict';
+// ---- state the extracted page functions close over -----------------------
+let accessStoreOn = true;
+let playbooksOn = false;
+let playbookDefault = '';
+let serverPlaybook = '';
+let playbookEffective = '';
+let serverMemory = '';
+let selections = {};
+let openUnlockRow = null;
+let openSelectRow = null;
+let unlockError = null;
+let selectError = null;
+
+// ---- stubs ---------------------------------------------------------------
+const domEls = {};
+function _el(id) {
+  if (!domEls[id]) domEls[id] = { id: id, style: {}, textContent: '', innerHTML: '' };
+  return domEls[id];
+}
+const document = { getElementById: _el };
+function escHtml(s) {
+  return String(s === null || s === undefined ? '' : s)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+function starredDataset() { return serverMemory || ''; }
+const toasts = [];
+function toast(msg, type) { toasts.push({ msg: String(msg), type: type || 'success' }); }
+let renderListCalls = 0;
+function renderList() { renderListCalls += 1; }
+function rowNameFrom(el) { return el && el._name ? el._name : null; }
+function handleAuthRejected() { throw new Error('unexpected auth rejection'); }
+const apiCalls = [];
+let apiResult = {};
+async function api(method, path, body) {
+  apiCalls.push({ method: method, path: path, body: body });
+  if (apiResult instanceof Error) throw apiResult;
+  return apiResult;
+}
+function assert(cond, what) { if (!cond) throw new Error('assertion failed: ' + what); }
+function assertEqual(actual, expected, what) {
+  const a = JSON.stringify(actual);
+  const e = JSON.stringify(expected);
+  if (a !== e) throw new Error(what + ': expected ' + e + ', got ' + a);
+}
+function _lastToast() { return toasts[toasts.length - 1] || { msg: '', type: '' }; }
+
+__PLAYBOOK_SECTION__
+
+__ROW_SECTION__
+
+async function main() {
+  // --- per-row control: inactive ▷ / active 📘, hidden when off -----------
+  accessStoreOn = true;
+  playbooksOn = true;
+  serverPlaybook = '';
+  serverMemory = '';
+  selections = {};
+  const rowInactive = renderRow({ name: 'ds-a', document_count: 2 });
+  assert(rowInactive.includes('class="playbook"'), 'inactive playbook control rendered');
+  assert(rowInactive.includes('>▷</button>'), 'inactive glyph is ▷');
+  assert(!rowInactive.includes('📘'), 'inactive row carries no active glyph');
+  assert(rowInactive.includes('togglePlaybook(this)'), 'control calls togglePlaybook');
+  assert(rowInactive.includes('aria-pressed="false"'), 'inactive aria-pressed=false');
+  assert(rowInactive.includes('toggleStar(this)'), 'memory star is still rendered');
+
+  serverPlaybook = 'ds-a';
+  const rowActive = renderRow({ name: 'ds-a', document_count: 2 });
+  assert(rowActive.includes('class="playbook bound"'), 'active playbook control styled');
+  assert(rowActive.includes('>📘</button>'), 'active glyph is 📘');
+  assert(rowActive.includes('aria-pressed="true"'), 'active aria-pressed=true');
+  assert(rowActive.includes('shared-playbook binding'), 'row meta marks the binding');
+  const rowOther = renderRow({ name: 'ds-b', document_count: 1 });
+  assert(!rowOther.includes('📘'), 'non-bound row has no active glyph');
+  assert(rowOther.includes('>▷</button>'), 'non-bound row shows inactive glyph');
+
+  playbooksOn = false;
+  const rowFeatureOff = renderRow({ name: 'ds-a', document_count: 2 });
+  assert(!rowFeatureOff.includes('togglePlaybook'), 'feature off hides the control');
+  assert(!rowFeatureOff.includes('📘') && !rowFeatureOff.includes('▷'), 'feature off renders no glyph');
+  assert(rowFeatureOff.includes('toggleStar(this)'), 'star unaffected when feature off');
+
+  playbooksOn = true;
+  accessStoreOn = false;
+  const rowNoStore = renderRow({ name: 'ds-a', document_count: 2 });
+  assert(!rowNoStore.includes('togglePlaybook'), 'store off hides the binding control (nothing persists)');
+  assert(rowNoStore.includes('toggleStar(this)'), 'star unaffected when store off');
+
+  // --- selection state parsing: pre-feature servers degrade gracefully -----
+  accessStoreOn = true;
+  applyPlaybookSelectionState({ enabled: true, selections: {}, memory_dataset: null });
+  assertEqual([playbooksOn, playbookDefault, serverPlaybook, playbookEffective], [false, '', '', ''], 'absent playbook fields mean feature off');
+  applyPlaybookSelectionState({ enabled: true, playbooks_enabled: true, playbook_default: 'team-playbooks', playbook_dataset: 'proj-playbooks', playbook_effective: 'proj-playbooks' });
+  assertEqual([playbooksOn, playbookDefault, serverPlaybook, playbookEffective], [true, 'team-playbooks', 'proj-playbooks', 'proj-playbooks'], 'playbook fields parsed');
+  applyPlaybookSelectionState(null);
+  assertEqual([playbooksOn, playbookDefault, serverPlaybook, playbookEffective], [false, '', '', ''], 'null resets playbook state');
+
+  // --- status line: effective / default / binding / inaccessible ----------
+  accessStoreOn = true;
+  playbooksOn = false;
+  serverPlaybook = ''; playbookEffective = ''; playbookDefault = '';
+  renderPlaybookHint();
+  assertEqual(_el('playbook-hint').style.display, 'none', 'feature off hides the status line');
+  assertEqual(_el('playbook-clear-btn').style.display, 'none', 'feature off hides the clear button');
+
+  playbooksOn = true;
+  serverPlaybook = ''; playbookEffective = ''; playbookDefault = '';
+  renderPlaybookHint();
+  assertEqual(_el('playbook-hint').style.display, 'block', 'feature on shows the status line');
+  assert(_el('playbook-status').textContent.includes('no deployment default'), 'no-default status');
+  assertEqual(_el('playbook-clear-btn').style.display, 'none', 'no binding → no clear button');
+
+  playbookDefault = 'team-playbooks'; playbookEffective = 'team-playbooks';
+  renderPlaybookHint();
+  let txt = _el('playbook-status').textContent;
+  assert(txt.includes('deployment default') && txt.includes('team-playbooks'), 'default status names the default');
+  assert(txt.includes("effective: 'team-playbooks'"), 'default status names the effective dataset');
+  assertEqual(_el('playbook-clear-btn').style.display, 'none', 'default-only → no clear button');
+
+  serverPlaybook = 'proj-playbooks'; playbookEffective = 'proj-playbooks';
+  renderPlaybookHint();
+  txt = _el('playbook-status').textContent;
+  assert(txt.includes("your binding is 'proj-playbooks'"), 'binding status names the binding');
+  assertEqual(_el('playbook-clear-btn').style.display, 'inline-flex', 'explicit binding → clear button shown');
+
+  playbookEffective = 'team-playbooks';
+  renderPlaybookHint();
+  txt = _el('playbook-status').textContent;
+  assert(txt.includes('not accessible right now'), 'inaccessible binding stated');
+  assert(txt.includes('team-playbooks'), 'fail-soft default named');
+
+  playbookEffective = ''; playbookDefault = '';
+  renderPlaybookHint();
+  txt = _el('playbook-status').textContent;
+  assert(txt.includes('personal memory'), 'no-resolution status says playbooks stay personal');
+
+  serverPlaybook = ''; playbookDefault = 'secret-default'; playbookEffective = '';
+  renderPlaybookHint();
+  txt = _el('playbook-status').textContent;
+  assert(txt.includes('secret-default') && txt.includes('not accessible'), 'inaccessible default stated');
+
+  accessStoreOn = false;
+  serverPlaybook = 'proj-playbooks'; playbookEffective = 'proj-playbooks';
+  renderPlaybookHint();
+  txt = _el('playbook-status').textContent;
+  assert(txt.includes('RAG_ACCESS_STORE'), 'store-off note explains binding is read-only');
+  assertEqual(_el('playbook-clear-btn').style.display, 'none', 'store off → clear hidden (cannot persist)');
+
+  // --- togglePlaybook: bind, move, clear; failures toast and keep state ----
+  accessStoreOn = true; playbooksOn = true;
+  serverPlaybook = ''; playbookEffective = ''; playbookDefault = 'team-playbooks';
+  renderListCalls = 0; apiCalls.length = 0;
+  apiResult = { status: 'ok', message: 'Playbook dataset bound: proj-playbooks.', playbook_dataset: 'proj-playbooks', playbook_effective: 'proj-playbooks' };
+  await togglePlaybook({ _name: 'proj-playbooks' });
+  assertEqual(apiCalls.length, 1, 'one POST on bind');
+  assertEqual(apiCalls[0], { method: 'POST', path: '/api/access/playbook-dataset', body: { dataset: 'proj-playbooks' } }, 'bind POST shape');
+  assertEqual(serverPlaybook, 'proj-playbooks', 'bind stores explicit binding');
+  assertEqual(playbookEffective, 'proj-playbooks', 'bind stores effective');
+  assertEqual(renderListCalls, 1, 'bind re-renders the list');
+  assertEqual(_lastToast().type, 'success', 'bind toast is success');
+  assert(_lastToast().msg.includes('bound'), 'bind toast carries the server message');
+
+  apiCalls.length = 0;
+  apiResult = { status: 'ok', message: 'Playbook dataset bound: other-ds.', playbook_dataset: 'other-ds', playbook_effective: 'other-ds' };
+  await togglePlaybook({ _name: 'other-ds' });
+  assertEqual(apiCalls[0].body, { dataset: 'other-ds' }, 'clicking another row moves the single binding');
+
+  apiCalls.length = 0;
+  apiResult = { status: 'ok', message: 'Playbook dataset binding cleared — following the deployment default (team-playbooks).', playbook_dataset: null, playbook_effective: 'team-playbooks' };
+  await togglePlaybook({ _name: 'other-ds' });
+  assertEqual(apiCalls[0], { method: 'POST', path: '/api/access/playbook-dataset', body: {} }, 'clicking the active row clears with an empty body');
+  assertEqual(serverPlaybook, '', 'active-row click drops the explicit binding');
+  assertEqual(playbookEffective, 'team-playbooks', 'active-row click falls back to the default effective');
+  assert(_lastToast().msg.includes('cleared'), 'clear toast carries the server message');
+
+  // clear button path
+  serverPlaybook = 'proj-playbooks'; playbookEffective = 'proj-playbooks';
+  apiCalls.length = 0;
+  apiResult = { status: 'ok', message: 'Playbook dataset binding cleared — following the deployment default (team-playbooks).', playbook_dataset: null, playbook_effective: 'team-playbooks' };
+  await clearPlaybookBinding();
+  assertEqual(apiCalls.length, 1, 'clear POSTs once');
+  assertEqual(apiCalls[0], { method: 'POST', path: '/api/access/playbook-dataset', body: {} }, 'clear POST shape');
+  assertEqual(serverPlaybook, '', 'clear button drops the explicit binding');
+  assertEqual(playbookEffective, 'team-playbooks', 'clear button restores the effective default');
+
+  apiCalls.length = 0;
+  await clearPlaybookBinding();
+  assertEqual(apiCalls.length, 0, 'clear with no binding is a no-op');
+
+  playbooksOn = false;
+  apiCalls.length = 0;
+  await togglePlaybook({ _name: 'proj-playbooks' });
+  assertEqual(apiCalls.length, 0, 'feature off toggle is a no-op');
+
+  playbooksOn = true; serverPlaybook = ''; playbookEffective = '';
+  apiResult = Object.assign(new Error('Dataset is read-only for your key'), { status: 409 });
+  apiCalls.length = 0;
+  await togglePlaybook({ _name: 'ro-ds' });
+  assertEqual(_lastToast().type, 'error', '409 surfaces as an error toast');
+  assert(_lastToast().msg.includes('read-only'), 'server detail surfaced in the toast');
+  assertEqual(serverPlaybook, '', 'failed bind leaves the binding untouched');
+
+  console.log('playbook ui ok');
+}
+
+main().then(
+  () => process.exit(0),
+  (err) => { console.error(err && err.stack ? err.stack : String(err)); process.exit(1); },
+);
+"""
+
+
+def test_playbook_binding_ui_behaviour_in_node():
+    """Behaviour: the real playbook-binding JS + renderRow are executed in Node
+    with stub state/DOM/API — per-row active/inactive/hidden control, status
+    line states, bind/move/clear POSTs, and failure handling."""
+    node = shutil.which("node")
+    if node is None:
+        print("  (node not available — skipping the playbook UI behaviour check)")
+        return
+    html = _access_page_html()
+    start = html.index(_PLAYBOOK_UI_START)
+    end = html.index(_PLAYBOOK_UI_END)
+    assert start < end, "playbook-binding section markers are out of order"
+    playbook_section = html[start:end]
+    for fn in ("function applyPlaybookSelectionState", "function playbookBindingOn",
+               "function applyPlaybookResponse", "function renderPlaybookHint",
+               "async function togglePlaybook", "async function clearPlaybookBinding"):
+        assert fn in playbook_section, f"playbook UI section lost {fn!r}"
+    row_start = html.index(_ROW_RENDER_START)
+    row_end = html.index(_ROW_RENDER_END)
+    assert row_start < row_end, "renderRow markers are out of order"
+    row_section = html[row_start:row_end]
+    assert "playbookBindingOn()" in row_section, "renderRow must consult playbookBindingOn()"
+    script = (
+        _PLAYBOOK_UI_HARNESS.replace("__PLAYBOOK_SECTION__", playbook_section).replace("__ROW_SECTION__", row_section)
+    )
+    workdir = Path(tempfile.mkdtemp(prefix="playbook-ui-"))
+    js = workdir / "playbook-ui-check.js"
+    js.write_text(script, encoding="utf-8")
+    try:
+        proc = subprocess.run([node, str(js)], capture_output=True, text=True, timeout=60)
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+    assert proc.returncode == 0, f"playbook UI check failed:\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    assert "playbook ui ok" in proc.stdout
