@@ -10,9 +10,12 @@ metadata:
   labels:
     app: {{ .Values.deployment.appName }}
 spec:
+  # Only the API Service: both Services carry app: rag-mcp-server, but the MCP
+  # Service has no "http" port and the sidecar serves no /metrics.
   selector:
     matchLabels:
       app: {{ .Values.deployment.appName }}
+      app.kubernetes.io/component: api
   endpoints:
     - port: http
       path: /metrics

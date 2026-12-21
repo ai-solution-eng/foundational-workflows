@@ -55,12 +55,15 @@ two-connection pattern). Adapt the prefixes below to whatever your client's tool
   `relevance` before trusting it.
 - **Read the labels, counts and relevance, not just the steps.** `evidence` is `proven` (at
   least one success), `failed` (`0 ok / M failed` — a negative signal; treat the procedure as
-  suspect) or `unproven` (`0/0` — a hypothesis). Ranking is `relevance × (0.5 + 0.5 ×
+  suspect) or `unproven` (`0/0` — a hypothesis). Ranking is `relevance × (0.6 + 0.4 ×
   confidence)` with Wilson confidence (z = 1.96, so `1/0` is weak and `9/2` outranks it): a
   relevant untried procedure can outrank an irrelevant proven one, and at equal relevance
   `proven` > `unproven` > `failed`. `project` is optional provenance, not a filter. When two
   playbooks for the same task disagree, BOTH are returned with their labels/counts and
-  `relevance`; pick deliberately, do not average them.
+  `relevance`; pick deliberately, do not average them. Reworded near-duplicates of one task
+  class (different `task_signature`, content-token Jaccard ≥ 0.30 over `task_signature` +
+  `applies_when`) are collapsed at recall to the best-ranked member — `collapsed_variants`
+  counts the others, which stay stored; `RAG_PLAYBOOK_NEARDUP_JACCARD` tunes/disables that.
 - Ask for the default `k=3`: conflicts are detected among the records the call returns, so
   `k=1` hides a disagreement.
 - **Scoring — auto first, manual only once.** The gateway scores every playbook id that

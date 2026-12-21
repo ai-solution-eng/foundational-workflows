@@ -55,7 +55,7 @@ replicaCount: 4
 
 image:
   repository: ghcr.io/ai-solution-eng/multimodal-rag-mcp
-  tag: v7.1.0
+  tag: v7.2.0
   pullPolicy: IfNotPresent
   # Optional content pin (P3-7, 2026-11-10 audit): when set, EVERY workload
   # (API, MCP sidecar, embed-batcher, all cron jobs) renders
@@ -162,7 +162,10 @@ embedBatcher:
 
 resources:
   app:
-    # HPA-calibrated: 2 cpu puts the 70% target at ~1.4 cores; memory 4Gi is the eviction floor.
+    # HPA-calibrated (pod-level): BOTH containers (API + MCP sidecar) repeat this
+    # request, so the pod asks 4 cores and the 70% target is ~2.8 cores/pod, not
+    # ~1.4 per container — the near-idle sidecar doubles the denominator (SCALE.md §12).
+    # memory 4Gi is the eviction floor.
     requests: {cpu: 2, memory: 4Gi}
     limits: {cpu: 4, memory: 8Gi}
 
