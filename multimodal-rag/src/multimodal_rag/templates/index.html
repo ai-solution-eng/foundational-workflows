@@ -495,7 +495,7 @@
   <div class="card" style="max-width:520px;margin:48px auto">
     <h2>Sign in</h2>
     <p class="muted" style="margin-bottom:16px;font-size:.85rem">
-      Use your platform single sign-on, or paste the per-user registry key issued to you.
+      Use your platform single sign-on, or paste your API key (the per-user registry key issued to you, or the deployment key on a single-key install).
       A pasted key stays in this browser and is sent only as the <span class="inline-code">X-RAG-Api-Key</span> header.
     </p>
     <div id="signin-sso-section" style="display:none;margin-bottom:14px">
@@ -514,7 +514,7 @@
     <form id="signin-key-form" autocomplete="off">
       <div class="form-group">
         <label for="signin-key-input">API key</label>
-        <input type="password" id="signin-key-input" autocomplete="off" spellcheck="false" placeholder="Paste your registry key">
+        <input type="password" id="signin-key-input" autocomplete="off" spellcheck="false" placeholder="Paste your API key">
       </div>
       <div class="form-group">
         <label class="check-row" title="Stores the key in this browser's localStorage until you sign out. Leave unchecked to keep it for this tab session only.">
@@ -524,11 +524,6 @@
       <div class="error-text" id="signin-error"></div>
       <button type="submit" class="btn btn-primary" id="signin-connect-btn">Connect</button>
     </form>
-    <div id="signin-operator" style="display:none;margin-top:14px;padding-top:12px;border-top:1px solid var(--border)">
-      <a href="#" onclick="continueAsOperator(event)" style="color:var(--accent);font-size:.8rem;text-decoration:none">
-        Continue as operator (use this deployment's key on this device)
-      </a>
-    </div>
   </div>
 </div>
 
@@ -1201,21 +1196,19 @@ let selectedDataset = null;
 let datasets = [];
 let datasetPasswords = {};  // dataset name → password (empty string = no password)
 let mediaTokens = {};       // dataset name → { token, expires } for media ?token= URLs
-// API-key auth (D23 SPA). The server embeds the deployment key as a meta
-// tag for key-configured deployments — but the SPA does NOT auto-send it on
-// identity-scoped calls anymore. After the boot /api/oidc-session probe
-// (credentials: same-origin; the stored key rides along — see below) exactly
-// one mode governs every request authHeaders() builds:
+// API-key auth (D23 SPA). The server NEVER embeds a key in the page (audit
+// 2026-12-21 Critical 2: the deployment key is no longer injected as a meta
+// tag — a public GET / handed the master key to anyone who could reach the
+// ClusterIP). After the boot /api/oidc-session probe (credentials:
+// same-origin; the stored key rides along — see below) exactly one mode
+// governs every request authHeaders() builds:
 //   'session'  — SSO cookie / forwarded JWT: requests carry NO key header
 //                (the cookie/JWT envelope authenticates each call);
-//   'paste'    — a per-user key the user pasted (rag-key-override marker
-//                set by storeKey); sent as X-RAG-Api-Key on every call —
-//                explicit keys outrank the SSO session (D19 precedence);
-//   'embedded' — ONLY the legacy-unconfigured fallback (no SSO flow, no
-//                registry clients, or a pre-D21 backend): today's behavior.
-// The embedded meta key is never pre-filled into any input; on SSO-enabled
-// deployments it is not even offered — the user pastes their own key.
-const RAG_API_KEY = (document.querySelector('meta[name="rag-api-key"]') || {}).content || '';
+//   'paste'    — a key the user pasted (deployment key or per-user registry
+//                key; rag-key-override marker set by storeKey); sent as
+//                X-RAG-Api-Key on every call — explicit keys outrank the SSO
+//                session (D19 precedence).
+// Anonymous visitors get the sign-in card and paste their key (or use SSO).
 
 const SS_KEY = 'rag-access-key';   // sessionStorage — this tab session only
 const LS_KEY = 'rag-access-key';   // localStorage — ONLY when "Remember" is set
@@ -1224,7 +1217,7 @@ const KEY_OVERRIDE = 'rag-key-override';  // sessionStorage marker: an explicitl
 
 // D23 SPA identity state (filled by the boot probe in the identity script).
 const state = {
-  keyMode: 'none',    // 'none' | 'session' | 'paste' | 'embedded'
+  keyMode: 'none',    // 'none' | 'session' | 'paste'
   identity: '',
   source: '',
   isAdmin: false,
@@ -1252,7 +1245,6 @@ function clearKey() {
 
 // The auth header set for THIS request, per the resolved key mode.
 function authHeaders() {
-  if (state.keyMode === 'embedded' && RAG_API_KEY) return { 'X-RAG-Api-Key': RAG_API_KEY };
   if (state.keyMode === 'paste') {
     const k = getStoredKey();
     if (k) return { 'X-RAG-Api-Key': k };
@@ -1261,13 +1253,17 @@ function authHeaders() {
 }
 
 // Mint (and cache) a short-lived, dataset-scoped media token so <img>/<video>
-// URLs never carry the dataset password in their query string.
+// URLs never carry the dataset password in their query string.  Mint one for
+// EVERY dataset, passwordless included: on a key-configured deployment a
+// passwordless dataset's files are no longer anonymously fetchable (audit
+// 2026-12-21 Critical 1), and the token is the supported <img> credential.
 async function ensureMediaToken(name) {
-  if (!datasetPasswords[name]) return '';          // public dataset — no token needed
   const cached = mediaTokens[name];
   if (cached && Date.now() < cached.expires) return cached.token;
   try {
-    const res = await api('POST', `/api/datasets/${name}/media-token`);
+    const pw = datasetPasswords[name] || '';
+    const res = await api('POST', `/api/datasets/${name}/media-token`, undefined, undefined,
+      pw ? { 'X-Dataset-Password': pw } : undefined);
     if (res && res.token) {
       const ttlMs = (res.ttl_seconds || 3600) * 1000;
       // Keep a 60s safety margin so tokens aren't used right at expiry.
@@ -1276,7 +1272,8 @@ async function ensureMediaToken(name) {
     }
   } catch (e) {
     // Token unavailable — media links render without a token (they will 403
-    // for protected datasets) rather than leaking the password in the URL.
+    // on a key-configured deployment) rather than leaking the password in the
+    // URL.
   }
   return '';
 }
@@ -1628,17 +1625,16 @@ async function selectDataset(name) {
 
 async function downloadBackup() {
   if (!selectedDataset) return;
-  const pw = datasetPasswords[selectedDataset] || '';
-  const url = `/api/datasets/${selectedDataset}/export` + (pw ? `?password=${encodeURIComponent(pw)}` : '');
+  // The password travels ONLY in the X-Dataset-Password header (below) —
+  // never in the URL (audit 2026-12-21 sec-code #8: access logs / history).
+  const url = `/api/datasets/${selectedDataset}/export`;
   const headers = { ...authHeaders(), ...passwordHeader() };
   await downloadBlob(url, headers, `${selectedDataset}-export.tar.gz`, 'Preparing backup…');
 }
 
 async function downloadDocuments(format = 'md') {
   if (!selectedDataset) return;
-  const pw = datasetPasswords[selectedDataset] || '';
-  const url = `/api/datasets/${selectedDataset}/documents/download?format=${format}`
-    + (pw ? `&password=${encodeURIComponent(pw)}` : '');
+  const url = `/api/datasets/${selectedDataset}/documents/download?format=${format}`;
   const headers = { ...authHeaders(), ...passwordHeader() };
   const ext = format === 'jsonl' ? 'jsonl' : 'md';
   await downloadBlob(url, headers, `${selectedDataset}-documents.${ext}`, 'Preparing download…');
@@ -2478,7 +2474,7 @@ async function addUrls() {
   try {
     const resp = await fetch(`/api/datasets/${selectedDataset}/batch-urls`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...(RAG_API_KEY ? { 'X-RAG-Api-Key': RAG_API_KEY } : {}), ...passwordHeader() },
+      headers: { 'Content-Type': 'application/json', ...authHeaders(), ...passwordHeader() },
       body: JSON.stringify({ urls }),
     });
 
@@ -3830,10 +3826,10 @@ async function initCaptionCheckboxes() {
 // degrades gracefully on older backends (missing flags/is_admin/stats →
 // the affected control or tab simply stays hidden).
 //
-// Sign-in hard rule (escalation guard): the embedded deployment key is
-// NEVER auto-sent unless the identity probe says the deployment is the
-// legacy-unconfigured case (no SSO flow, no registry clients, or a pre-D21
-// backend). See the key-mode contract at the top of the main script.
+// Sign-in hard rule: NO deployment key is ever embedded in the page or
+// auto-sent from page configuration (audit 2026-12-21 Critical 2). The SPA
+// only uses an SSO session (cookie/JWT) or a key the user pasted into the
+// sign-in card; see the key-mode contract at the top of the main script.
 // =======================================================================
 
 const APP_TABS = ['datasets', 'access', 'admin', 'stats', 'inspector', 'memory'];
@@ -4334,11 +4330,10 @@ function renderIdentityChip() {
   // pasted/remembered API key.  An SSO/OIDC session is owned by the identity
   // provider (the platform edge's cookie or the D22 HttpOnly session cookie);
   // ending it from the page does not end the platform's IdP session, which
-  // re-authenticates — so the button would look like a no-op.  The embedded
-  // deployment key is injected server-side and cannot be forgotten either.
+  // re-authenticates — so the button would look like a no-op.
   signout.style.display =
     (state.keyMode === 'paste' && getStoredKey()) ? 'inline-flex' : 'none';
-  if (keylink) keylink.style.display = state.keyMode === 'embedded' ? 'none' : 'inline';
+  if (keylink) keylink.style.display = 'inline';
 }
 
 // Reachable only from a pasted/remembered key now (SSO/OIDC sessions hide
@@ -4401,8 +4396,6 @@ function showSignInCard() {
     : state._ssoAvailable === true;
   document.getElementById('signin-sso-section').style.display = ssoOn ? 'block' : 'none';
   document.getElementById('signin-divider').style.display = ssoOn ? 'flex' : 'none';
-  document.getElementById('signin-operator').style.display =
-    (RAG_API_KEY && !ssoOn) ? 'block' : 'none';
   if (state.gated) {
     const errEl = document.getElementById('signin-error');
     errEl.textContent = 'Sign-in required';
@@ -4435,12 +4428,6 @@ async function connectWithKey(event) {
   state.keyMode = 'paste';
   await enterWorkspace(state.requestedTab);
   btn.disabled = false;
-}
-
-function continueAsOperator(event) {
-  event.preventDefault();
-  state.keyMode = 'embedded';
-  enterWorkspace(state.requestedTab);
 }
 
 // ---------------------------------------------------------------------
@@ -4485,24 +4472,6 @@ async function ssoLoginAvailable(sess) {
   }
 }
 
-// Registry clients configured? Only askable WITH a key — this probe uses
-// the embedded deployment key and decides the legacy-unconfigured case:
-// 200 + zero clients → key-unconfigured legacy → embedded mode allowed.
-async function registryProbeWithEmbedded() {
-  if (!RAG_API_KEY) return false;
-  try {
-    const r = await fetch('/api/admin/clients', {
-      headers: { 'X-RAG-Api-Key': RAG_API_KEY },
-      credentials: 'same-origin',
-    });
-    if (!r.ok) return false;
-    const j = await r.json();
-    return Array.isArray(j.clients) && j.clients.length > 0;
-  } catch (e) {
-    return false;
-  }
-}
-
 async function applyIdentity(sess) {
   state.flags = (sess && sess.flags) || null;
   if (sess && sess.__gate) { state.keyMode = 'none'; state.gated = true; return; }
@@ -4529,19 +4498,10 @@ async function applyIdentity(sess) {
   if (getStoredKey()) { state.keyMode = 'paste'; return; }
   const ssoOn = await ssoLoginAvailable(sess);
   state._ssoAvailable = ssoOn;
-  if (!ssoOn && RAG_API_KEY) {
-    // No SSO flow served (probe: /oauth/login 404 when inert) AND a
-    // deployment key embedded. Keep today's embedded-key behavior for the
-    // legacy-unconfigured cases: a pre-D21 backend (payload carries no
-    // flags and no oidc block) — its whoami cannot arbitrate, so stay
-    // byte-compatible with history — or a D21+/D23 backend whose client
-    // registry is UNCONFIGURED (empty /api/admin/clients under the
-    // deployment key). Otherwise → sign-in card (paste mode).
-    const preD21 = !state.flags && !(sess && sess.oidc);
-    const legacy = preD21 || (await registryProbeWithEmbedded()) === false;
-    state.keyMode = legacy ? 'embedded' : 'paste';
-    return;
-  }
+  // No embedded deployment key exists any more (audit 2026-12-21 Critical 2):
+  // an anonymous visitor — with or without an SSO flow — lands on the
+  // sign-in card and pastes a key (or signs in with SSO).  No key is ever
+  // pre-filled or sent from page configuration.
   state.keyMode = 'paste';
 }
 
@@ -4575,7 +4535,7 @@ async function enterWorkspace(initialTab, isManage) {
   // Same as above: a failed boot access load re-flags the catalog stale.
   ensureAccessLoaded().then(function (ok) { if (!ok) _accessListStale = true; });
   renderMemoryPanel();   // D23 addendum: memory front and center (or hidden)
-  renderSelfMintCard();   // D25: right on first paint (paste/embedded → hidden)
+  renderSelfMintCard();   // D25: right on first paint (paste → hidden)
   switchAppTab(initialTab);
   document.getElementById('app-tabs').style.display = 'flex';
 }
@@ -4961,9 +4921,9 @@ function findAccessRow(name) {
 //
 // The card renders ONLY when state.keyMode === 'session' AND the whoami
 // flags carry self_mint: paste mode means the user already holds a key in
-// this browser, embedded mode is the legacy-unconfigured fallback, and the
-// flag's absence keeps pre-D25 deployments byte-compatible (card stays
-// display:none forever). Any 409/403/404 from the pair hides the card
+// this browser, and the flag's absence keeps pre-D25 deployments
+// byte-compatible (card stays display:none forever). Any 409/403/404 from
+// the pair hides the card
 // silently — the deployment is not offering self-mint to this session.
 // =======================================================================
 

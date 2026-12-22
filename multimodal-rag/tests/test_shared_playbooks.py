@@ -9,7 +9,8 @@ clients_registry gates (only the DatasetManager is injected):
 Covered: add_memory kind="playbook" routing (shared default + opt-out + legacy
 fallback), recall_playbooks' two-scope merge / provenance / cross-scope dedupe
 / conflict semantics, record_playbook_outcome owner lookup + the narrow
-default-store scoring allowance for a read-only caller + last_scored_by +
+default-store SCORING allowance for a read-only caller (emitting/superseding
+a playbook needs write access — audit sec-code #3) + last_scored_by +
 cross-process lock, delete_memory cross-scope location and write-only deletion,
 list_memories scope="playbooks", the prompt-injection guard on explicit
 dataset_name, and the degraded (missing/locked) shared-scope paths.
@@ -528,23 +529,24 @@ def test_record_playbook_outcome_refuses_a_non_playbook_in_either_scope(shared_s
         _score(shared_note)
 
 
-def test_read_only_caller_can_emit_and_score_the_default_store(shared_store, monkeypatch):
-    """CRITICAL PATH: the gateway scoring loop for a read-only registry key."""
+def test_read_only_caller_can_score_but_not_emit_or_delete_the_default_store(shared_store, monkeypatch):
+    """Audit sec-code #3: the narrow allowance is SCORE-ONLY for a reader.
+
+    A read-only registry key may score an EXISTING shared playbook (the
+    gateway evidence loop) but may NOT emit a new one, supersede one, or
+    delete one — those are mutations of the team store and need write access.
+    """
     monkeypatch.setenv("MEMORY_DATASET", PERSONAL)
+    sid = _seed_doc(shared_store, DEFAULT, "recover a stuck pod", ["check finalizers", "check webhook"])
     alice = _client("alice", {PERSONAL, DEFAULT}, grants={PERSONAL: "rw", DEFAULT: "ro"})
     with _as(alice):
-        # The read-only key resolves the default playbook store and may EMIT there.
-        out = _write_playbook("recover a stuck pod", ["check finalizers", "check webhook"])
-        assert out["dataset"] == DEFAULT
-        sid = out["stored_ids"][0]
-        assert _meta(shared_store, DEFAULT, sid)["author_identity"] == "alice"
-
-        # recall sees it, then scoring it is ALLOWED via the narrow allowance.
+        # The read-only key resolves the default playbook store and recall sees it.
         recalled = _recall(task="recover a stuck pod")
         assert recalled["playbook_dataset"] == DEFAULT
         shared_rec = [r for r in recalled["records"] if r["memory_id"] == sid]
         assert shared_rec and shared_rec[0]["scope"] == "shared"
 
+        # SCORING the existing record is ALLOWED via the narrow allowance.
         scored = _score(sid, note="gateway scoring loop")
         assert scored["status"] == "recorded"
         assert scored["scope"] == "shared" and scored["dataset"] == DEFAULT
@@ -552,8 +554,12 @@ def test_read_only_caller_can_emit_and_score_the_default_store(shared_store, mon
         assert scored["last_scored_by"] == "alice"
         assert _meta(shared_store, DEFAULT, sid)["success_count"] == 1
 
-        # ...but the allowance does NOT extend to DELETING from the shared store
-        # (deletion uses the normal write gate).
+        # EMITTING a new playbook to the shared default is REFUSED (ro grant).
+        with pytest.raises(mcp.ToolError, match="read-only for this key"):
+            _write_playbook("rotate a service token", ["drain", "rotate"])
+        assert _ids(shared_store, DEFAULT) == {sid}
+
+        # ...and the allowance does NOT extend to DELETING from the shared store.
         with pytest.raises(mcp.ToolError, match="read-only"):
             asyncio.run(mcp.delete_memory(memory_ids=[sid]))
         assert sid in _ids(shared_store, DEFAULT)

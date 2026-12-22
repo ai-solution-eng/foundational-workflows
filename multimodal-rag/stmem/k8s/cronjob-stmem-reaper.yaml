@@ -398,6 +398,7 @@ spec:
             app.kubernetes.io/name: stmem-reaper
         spec:
           restartPolicy: Never
+          automountServiceAccountToken: false
           securityContext:
             runAsNonRoot: true
             runAsUser: 65534
@@ -405,7 +406,7 @@ spec:
               type: RuntimeDefault
           initContainers:
             - name: ensure-dataset
-              image: python:3.12-alpine
+              image: python:3.14.10-slim-trixie@sha256:22eafb370920ad8b429e0aec3fff433e0669968519f5d60469d83729c138b28b
               command: ["python3", "/stmem/stmem.py", "ensure-dataset"]
               volumeMounts:
                 - name: script
@@ -427,8 +428,9 @@ spec:
                   drop: ["ALL"]
           containers:
             - name: reaper
-              # F6: pin by digest before production (tag is mutable + Docker Hub).
-              image: python:3.12-alpine
+              # Pinned by digest to the same base as docker/Dockerfile (stmem.py
+              # is stdlib-only, so the newer Python is compatible).
+              image: python:3.14.10-slim-trixie@sha256:22eafb370920ad8b429e0aec3fff433e0669968519f5d60469d83729c138b28b
               command: ["python3", "/stmem/stmem.py", "reap"]
               volumeMounts:
                 - name: script

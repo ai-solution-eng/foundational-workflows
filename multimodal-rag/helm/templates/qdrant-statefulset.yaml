@@ -59,7 +59,40 @@ spec:
         - name: qdrant
           image: "{{ .Values.qdrant.image.repository }}:{{ .Values.qdrant.image.tag }}{{ if .Values.qdrant.image.digest }}@{{ .Values.qdrant.image.digest }}{{ end }}"
           imagePullPolicy: {{ .Values.qdrant.image.pullPolicy }}
+          command:
+            - /bin/sh
+            - -c
+            - |
+              # Qdrant API key (2026-12-21 audit): QDRANT_API_KEY arrives from
+              # the Secret (chart-managed explicit env, or envFrom in
+              # user-secret mode) and is mapped to qdrant's own variable ONLY
+              # when non-empty — an empty opt-out never renders an empty key.
+              if [ -n "${QDRANT_API_KEY:-}" ]; then export QDRANT__SERVICE__API_KEY="$QDRANT_API_KEY"; fi
+              exec /qdrant/qdrant
+          {{- if .Values.modelSecrets.existingSecret }}
+          # User-owned model Secret mode: envFrom both Secrets (later source
+          # wins) so the user Secret's QDRANT_API_KEY overrides the seed; the
+          # command wrapper maps it to QDRANT__SERVICE__API_KEY. Chart-managed
+          # mode uses an explicit secretKeyRef below so qdrant is NOT handed the
+          # whole model-keys Secret.
+          envFrom:
+            - secretRef:
+                name: {{ .Values.deployment.name }}-model-keys
+            - secretRef:
+                name: {{ .Values.modelSecrets.existingSecret }}
+          {{- end }}
           env:
+            {{- if not .Values.modelSecrets.existingSecret }}
+            # Qdrant API key (2026-12-21 audit): gates the qdrant HTTP/gRPC API;
+            # clients read the same key as QDRANT_API_KEY. The command wrapper
+            # maps it to QDRANT__SERVICE__API_KEY when non-empty
+            # (qdrant.allowUnauthenticated: true renders an empty key = open).
+            - name: QDRANT_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.deployment.name }}-model-keys
+                  key: QDRANT_API_KEY
+            {{- end }}
             {{- if .Values.qdrant.telemetryDisabled }}
             # Qdrant phones home to telemetry.qdrant.io hourly; on clusters
             # without open internet egress that fails ~24x/day per node and

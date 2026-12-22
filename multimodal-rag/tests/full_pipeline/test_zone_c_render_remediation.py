@@ -349,6 +349,13 @@ def test_require_pinned_keys_passes_with_pinned_values(chart: str) -> None:
         # P2-29 (2026-11-20): the guard now also covers REDIS_PASSWORD — pin it.
         "--set",
         "redis.password=test-redis-pw",
+        # 2026-12-21: the guard also covers the generated QDRANT_API_KEY and
+        # EMBED_BATCHER_TOKEN (embed-batcher is rendered by the large chart;
+        # --set is harmless on the other two).
+        "--set",
+        "qdrant.apiKey=test-qdrant-key",
+        "--set",
+        "embedBatcher.token=test-embed-token",
     )
 
 
@@ -381,6 +388,12 @@ def test_pinned_rest_keys_render_byte_identical(chart: str) -> None:
         # scale charts when unset — pin it to keep "no other random source" true.
         "--set",
         "redis.password=test-redis-pw",
+        # 2026-12-21: QDRANT_API_KEY and EMBED_BATCHER_TOKEN are generated
+        # per-render when unset too — pin them.
+        "--set",
+        "qdrant.apiKey=test-qdrant-key",
+        "--set",
+        "embedBatcher.token=test-embed-token",
     )
     a = _render_ok(chart, *args)
     b = _render_ok(chart, *args)

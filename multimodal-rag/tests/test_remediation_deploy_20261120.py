@@ -131,7 +131,8 @@ def _gate_code(rendered: str, cron_needle: str) -> str:
 
 def _enabled_args(cron: str) -> tuple[str, ...]:
     if cron == "backups":
-        return ("--set", "backups.enabled=true")
+        # 2026-12-21: backups.enabled now fails the render without a bucket.
+        return ("--set", "backups.enabled=true", "--set", "backups.bucket=test-bucket")
     if cron == "watched-sources":
         return (
             "--set", "watchedSources.enabled=true",
@@ -247,6 +248,8 @@ def test_p2_25_gate_behavior(scenario: str, expected_rc: int, tmp_path: Path) ->
 
 _ALL_ENABLED = (
     "--set", "backups.enabled=true",
+    # 2026-12-21: backups.enabled now fails the render without a bucket.
+    "--set", "backups.bucket=test-bucket",
     "--set", "watchedSources.enabled=true",
     "--set", "watchedSources.sources[0].dataset=reports",
     "--set", "watchedSources.sources[0].prefixes[0]=s3://mm-rag-drop/reports/",
@@ -413,8 +416,11 @@ def test_p2_30_platform_ca_gated_by_default(chart: str) -> None:
 def test_p2_30_tls_verify_knob_documented(chart: str) -> None:
     values = (REPO / chart / "values.yaml").read_text()
     assert "REMOTE_CA_BUNDLE" in values, "the REMOTE_CA_BUNDLE opt-out must be documented in values.yaml"
-    # nosemgrep: AEGIS-LLM-005 — documentation assertion, not a TLS client: chart values record legacy verify=False
-    assert "verify=False" in values, "the verify=False legacy default must be called out in values.yaml"
+    # Late TLS rework (2026-12-21): the old "verify=False default" note is gone.
+    # values.yaml must document the NEW truth — verification ON by default, the
+    # platformCa CA pin, and the explicit rag.remoteInsecureTls opt-out.
+    assert "remoteInsecureTls" in values, "the rag.remoteInsecureTls opt-in must be documented in values.yaml"
+    assert "system trust store" in values, "values.yaml must state remote model TLS verification is ON (system trust store)"
     parsed = yaml.safe_load(values)
     pca = parsed["security"]["oidc"].get("platformCa")
     assert pca is not None and "configMapName" in pca, "security.oidc.platformCa must exist in every chart"

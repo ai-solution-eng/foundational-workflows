@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "multimodal-rag"
-version = "7.2.0"
+version = "7.3.1"
 description = "Multimodal RAG MCP server — ingestion, hybrid retrieval (dense + bm25), memory"
 requires-python = ">=3.14"
 # Dependency source of truth for the IMAGE is docker/requirements.txt (the

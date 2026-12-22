@@ -53,6 +53,14 @@ _INGEST_ALLOW_HOSTS = tuple(h.strip().lower() for h in os.environ.get("INGEST_AL
 # cannot reach internal/loopback targets (SSRF).
 _INGEST_BLOCK_PRIVATE = os.environ.get("INGEST_BLOCK_PRIVATE_HOSTS", "true").lower() in ("1", "true", "yes")
 
+_DEFAULT_PORTS = {"http": 80, "https": 443}
+
+#: Documented default port of the REST API server (api_server.py:6, --port
+#: default 8000).  With MEDIA_BASE_URL unset (local dev) this is the only
+#: loopback port accepted for the server's own media-file route; any other
+#: loopback port is some other process on the host and is refused.
+_DEFAULT_API_PORT = 8000
+
 
 def _host_matches_allowlist(host: str) -> bool:
     host = host.lower()
@@ -68,10 +76,11 @@ def _host_matches_allowlist(host: str) -> bool:
 def _host_is_private(host: str, allow_loopback: bool = False) -> bool:
     """Return True if *host* is or resolves to a private/loopback/link-local address.
 
-    With ``allow_loopback=True`` (the query-time media policy) loopback
-    addresses and the literal name ``localhost`` are *not* considered
-    private: clients legitimately hand the server's own media URLs
-    (``http://localhost:8000/api/datasets/...``) back to the query tools.
+    Raw classification helper.  ``allow_loopback=True`` only reclassifies
+    loopback addresses/names as non-private for callers that have ALREADY
+    decided a loopback target is permitted (the query-time media policy does
+    that with the URL-aware own-media-surface predicate
+    :func:`_media_origin_exempt`; it never blanket-allowlists loopback).
     """
     import ipaddress
     import socket
@@ -119,6 +128,144 @@ def _addresses_private(addrs, allow_loopback: bool = False) -> bool:
         if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved:
             return True
     return False
+
+
+def _parse_origin(url: str) -> tuple[str, str, int, str]:
+    """Return ``(scheme, host, effective_port, path)`` for *url*.
+
+    Scheme/host are lowercased, a trailing hostname dot is stripped, and an
+    omitted port is filled in from the scheme (http 80 / https 443).  Raises
+    :class:`ValueError` on a malformed port or an unparseable URL.
+    """
+    from urllib.parse import urlsplit
+
+    try:
+        parts = urlsplit(str(url).strip())
+    except ValueError as e:
+        raise ValueError(f"URL could not be parsed: {e}") from e
+    scheme = parts.scheme.lower()
+    host = (parts.hostname or "").lower().rstrip(".")
+    try:
+        port = parts.port
+    except ValueError as e:
+        raise ValueError(f"URL has a malformed port: {e}") from e
+    port = port or _DEFAULT_PORTS.get(scheme, 0)
+    return scheme, host, port, parts.path or "/"
+
+
+def _is_loopback_host(host: str) -> bool:
+    """True when *host* is a loopback IP literal (127.0.0.0/8, ::1), the
+    literal name ``localhost``, or a name under the reserved ``.localhost``
+    suffix.  Pure string/ipaddress classification — no DNS lookup."""
+    import ipaddress
+
+    hostname = (host or "").strip().strip("[]").lower().rstrip(".")
+    if not hostname:
+        return False
+    if hostname == "localhost" or hostname.endswith(".localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(hostname).is_loopback
+    except ValueError:
+        return False
+
+
+def _own_media_origin() -> tuple[str, str, int, str] | None:
+    """Parse ``MEDIA_BASE_URL`` into ``(scheme, host, effective_port, base_path)``.
+
+    Read per call (env convention: tests/operators change it without
+    re-importing).  Returns ``None`` when unset/blank or not an http(s) URL
+    with a host; ``base_path`` is the URL path prefix with trailing slashes
+    stripped (usually ``""`` — the charts render ``https://<endpoint>``).
+    """
+    raw = (os.environ.get("MEDIA_BASE_URL", "") or "").strip()
+    if not raw:
+        return None
+    try:
+        scheme, host, port, path = _parse_origin(raw)
+    except ValueError:
+        return None
+    if scheme not in _DEFAULT_PORTS or not host:
+        return None
+    return scheme, host, port, path.rstrip("/")
+
+
+def _origin_matches(target: tuple[str, str, int], own: tuple[str, str, int, str]) -> bool:
+    """True when *target* (scheme, host, effective port) is the same origin
+    as *own* (``_own_media_origin()`` result).
+
+    Host comparison is exact (both already lowercased, trailing dot
+    stripped): loopback hostnames are NOT collapsed into one class, so a URL
+    must use the host MEDIA_BASE_URL advertises (fail-closed; matches the
+    documented "scheme + host + effective port" origin contract).  A public
+    MEDIA_BASE_URL therefore never admits a loopback URL.
+    """
+    t_scheme, t_host, t_port = target
+    o_scheme, o_host, o_port = own[0], own[1], own[2]
+    return t_scheme == o_scheme and t_port == o_port and t_host == o_host
+
+
+def _is_media_serving_path(path: str, *, base_path: str = "") -> bool:
+    """True when *path* is the server's media file-serving shape
+    ``{base_path}/api/datasets/<dataset>/files/<file>`` — the route
+    ``api_serve_file`` serves, and the only shape the server mints with
+    ``MEDIA_BASE_URL`` (``mcp_server._public_media_url``,
+    ``rag_system._pvc_to_http_url``).
+
+    Both the raw and percent-decoded forms must have the shape, with no
+    ``.``/``..`` segments (raw or encoded) and no backslashes — so a loopback
+    URL cannot be shaped to reach another route or a traversal path.
+    """
+    from urllib.parse import unquote
+
+    if not path or not path.startswith("/"):
+        return False
+    prefix = (base_path.rstrip("/") if base_path else "") + "/api/datasets/"
+    decoded = unquote(path)
+    if "\\" in path or "\\" in decoded:
+        return False
+    for candidate in (path, decoded):
+        if not candidate.startswith(prefix):
+            return False
+        rest = candidate[len(prefix) :]
+        bits = rest.split("/", 2)
+        if len(bits) != 3:
+            return False
+        dataset, files_literal, file_path = bits
+        if not dataset or files_literal != "files" or not file_path:
+            return False
+        if any(seg in (".", "..") for seg in candidate.split("/")):
+            return False
+    return True
+
+
+def _media_origin_exempt(scheme: str, host: str, port: int, path: str) -> bool:
+    """True when a media-mode URL targets this deployment's own media surface
+    and is therefore exempt from the private/loopback block — the ONE
+    loopback/own-origin predicate, shared by ``_check_media_url_policy`` and
+    every hop of ``validate_fetch_url`` (so redirects are judged exactly like
+    the original URL).
+
+    An own-media-surface URL is:
+
+    * ``MEDIA_BASE_URL`` set — origin (scheme + host + effective port) equal
+      to MEDIA_BASE_URL's origin AND path equal to the media file-serving
+      shape the server mints (``/api/datasets/<dataset>/files/<path>``,
+      served by ``api_serve_file``).  The host is matched exactly, so a
+      public MEDIA_BASE_URL never admits a loopback URL; the old hostname-only
+      exemption (any scheme/port/path on that host) is gone.
+    * ``MEDIA_BASE_URL`` unset (local dev; the server falls back to relative
+      paths) — a loopback host (``localhost``, 127.0.0.0/8, ``::1``) on the API
+      server's documented default port 8000 with that same media path shape.
+      Any other loopback port is refused (fail-closed: it is some other
+      process on the pod/host).
+    """
+    own = _own_media_origin()
+    if own is not None:
+        if not _origin_matches((scheme, host, port), own):
+            return False
+        return _is_media_serving_path(path, base_path=own[3])
+    return _is_loopback_host(host) and port == _DEFAULT_API_PORT and _is_media_serving_path(path)
 
 
 def _check_url_policy(url: str) -> None:
@@ -184,11 +331,27 @@ def _check_media_url_policy(url: str) -> None:
     (``POST /documents``, MCP ``add_memory``), which the server fetches at
     embed time and again at query time.
 
-    For http(s): same rules as :func:`_check_url_policy` with one difference —
-    loopback is allowed by default, because clients legitimately pass the
-    server's own media URLs (``http://localhost:8000/api/datasets/...?token=...``)
-    back to these tools.  ``INGEST_ALLOW_HOSTS`` remains authoritative when
-    set; set ``INGEST_BLOCK_PRIVATE_HOSTS=false`` to disable (not recommended).
+    For http(s): same rules as :func:`_check_url_policy` with ONE carefully
+    scoped difference — loopback (and ``localhost``) is allowed ONLY for this
+    deployment's own media surface, because clients legitimately hand the
+    server's own media URLs back to these tools:
+
+    * ``MEDIA_BASE_URL`` set: a loopback URL must match MEDIA_BASE_URL's
+      origin (scheme + host + effective port) AND be the media file-serving
+      path shape the server mints (``/api/datasets/<dataset>/files/<path>``,
+      served by ``api_serve_file``).  A public MEDIA_BASE_URL therefore never
+      admits a loopback URL, and any other loopback port/path is refused.
+    * ``MEDIA_BASE_URL`` unset (local dev; the server mints relative paths):
+      loopback is allowed only for that same media path shape on the API
+      server's documented default port 8000.
+    * A non-loopback host is exempt only when its origin matches
+      ``MEDIA_BASE_URL`` (host + scheme + port — not hostname alone) AND its
+      path is that same media file-serving shape.
+
+    ``INGEST_ALLOW_HOSTS`` remains authoritative when set (checked first, so
+    listing a loopback host there is the explicit operator override); set
+    ``INGEST_BLOCK_PRIVATE_HOSTS=false`` to disable the block entirely (not
+    recommended).
 
     For everything else (audit P0-2 — this used to be a silent ``return``,
     so ``file:///etc/passwd`` sailed through every entry gate that funnels
@@ -220,21 +383,19 @@ def _check_media_url_policy(url: str) -> None:
         return
     from urllib.parse import urlparse
 
-    host = urlparse(url).hostname or ""
-    # The server's OWN media host (MEDIA_BASE_URL) is trusted: search results
-    # mint self-referential media URLs on it by design (HMAC-token protected),
-    # so refusing to fetch them back breaks inspect_media and client previews
-    # for exactly the URLs this server issued.  Read per call (env convention);
-    # everything else keeps the strict private/SSRF rules.
-    own_media_host = (os.environ.get("MEDIA_BASE_URL", "") or "").strip()
-    if own_media_host:
-        own_media_host = (urlparse(own_media_host).hostname or "").strip().lower()
-    else:
-        own_media_host = ""
-    own_media_host = (own_media_host or "").strip().lower()
+    parsed = urlparse(url)
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower().rstrip(".")
+    path = parsed.path or "/"
+    try:
+        port = parsed.port or _DEFAULT_PORTS.get(scheme, 0)
+    except ValueError:
+        port = 0  # malformed port: cannot be the own origin (fetch re-checks it)
+    own_origin = _own_media_origin()
+    own_media_host = own_origin[1] if own_origin else ""
     # P2-5 (audit 2026-11-10): the explicit allowlist is checked FIRST.  It is
     # the operator's authoritative egress policy (see the docstring), so the
-    # own-media-host exemption below must never pre-empt it — otherwise a
+    # own-media-surface exemption below must never pre-empt it — otherwise a
     # strict INGEST_ALLOW_HOSTS silently admits every URL on the
     # MEDIA_BASE_URL hostname (and skips the private-range block with it).
     #
@@ -250,20 +411,29 @@ def _check_media_url_policy(url: str) -> None:
                 + (f"={','.join(_INGEST_ALLOW_HOSTS)}" if _INGEST_ALLOW_HOSTS else "")
             )
         return
-    if own_media_host and host == own_media_host:
+    # The server's OWN media surface is trusted: search results mint
+    # self-referential media URLs on it by design (HMAC-token protected), so
+    # refusing to fetch them back breaks inspect_media and client previews for
+    # exactly the URLs this server issued.  Origin-checked, and loopback only
+    # for the own media origin + media-file path shape (audit 2026-12-21,
+    # sec-code #4: the old blanket allow_loopback=True admitted every loopback
+    # address/port and localhost back into the server).
+    if _media_origin_exempt(scheme, host, port, path):
         return
-    if _INGEST_BLOCK_PRIVATE and _host_is_private(host, allow_loopback=True):
+    if not _INGEST_BLOCK_PRIVATE:
+        return
+    if _is_loopback_host(host) or _host_is_private(host, allow_loopback=False):
         raise ValueError(
             f"URL host '{host}' resolves to a private/internal address "
-            f"(INGEST_BLOCK_PRIVATE_HOSTS=true; add it to INGEST_ALLOW_HOSTS to permit)"
+            f"(INGEST_BLOCK_PRIVATE_HOSTS=true; loopback is allowed only for this deployment's "
+            f"own media surface — MEDIA_BASE_URL origin + /api/datasets/<name>/files/<path>; "
+            f"add it to INGEST_ALLOW_HOSTS to permit)"
         )
 
 
 # ---------------------------------------------------------------------------
 # DNS-rebinding pin (check-time DNS == fetch-time DNS)
 # ---------------------------------------------------------------------------
-
-_DEFAULT_PORTS = {"http": 80, "https": 443}
 
 
 @dataclass(frozen=True)
@@ -315,6 +485,15 @@ def validate_fetch_url(url: str, *, allow_loopback: bool = True) -> PinnedUrl:
     answer that changes between the check and the connect cannot reroute
     the fetch.
 
+    ``allow_loopback=True`` (the query-time media mode) is NOT a blanket
+    loopback pass: a loopback target is allowed only when
+    :func:`_media_origin_exempt` says it is this deployment's own media
+    surface (MEDIA_BASE_URL origin + media-file path shape; or, with
+    MEDIA_BASE_URL unset, a loopback media-file path on port 8000).  That
+    same predicate also gates the non-loopback own-origin exemption.  Every
+    redirect hop is validated through this same function, so a public URL
+    redirecting to an arbitrary loopback address/port is refused.
+
     Raises :class:`ValueError` on any policy violation (unresolved hosts
     included — fail-closed, matching :func:`_host_is_private`).
     """
@@ -336,12 +515,20 @@ def validate_fetch_url(url: str, *, allow_loopback: bool = True) -> PinnedUrl:
     except ValueError as e:
         raise ValueError(f"URL has a malformed port: {e}") from e
     port = port or _DEFAULT_PORTS[scheme]
+    path = parts.path or "/"
 
     allowlisted = bool(_INGEST_ALLOW_HOSTS) and _host_matches_allowlist(host)
     if _INGEST_ALLOW_HOSTS and not allowlisted:
         raise ValueError(
             f"URL host '{host}' is not allowed by INGEST_ALLOW_HOSTS" + f"={','.join(_INGEST_ALLOW_HOSTS)}"
         )
+
+    # Media-mode own-media-surface exemption.  Loopback is admitted ONLY when
+    # the URL is this deployment's own media surface (origin + path shape);
+    # allow_loopback=False (ingest) never gets the exemption.  Redirect hops
+    # go through this same validation, so a public URL bouncing to an
+    # arbitrary loopback target is refused here.
+    exempt = bool(allow_loopback) and _media_origin_exempt(scheme, host, port, path)
 
     literal = False
     try:
@@ -355,7 +542,12 @@ def validate_fetch_url(url: str, *, allow_loopback: bool = True) -> PinnedUrl:
         # Proxy: egress DNS belongs to the proxy (pin skipped — the same
         # documented residual as the searxng port); the check-time
         # resolution is still classified below.
-        if not allowlisted and _INGEST_BLOCK_PRIVATE and _host_is_private(host, allow_loopback=allow_loopback):
+        if (
+            not allowlisted
+            and _INGEST_BLOCK_PRIVATE
+            and not exempt
+            and _host_is_private(host, allow_loopback=False)
+        ):
             _raise_private_host_error(host, allow_loopback)
         return PinnedUrl(
             url=str(url).strip(),
@@ -386,7 +578,12 @@ def validate_fetch_url(url: str, *, allow_loopback: bool = True) -> PinnedUrl:
     if not ips:
         raise ValueError(f"URL host '{host}' resolved to no address")
 
-    if not allowlisted and _INGEST_BLOCK_PRIVATE and _addresses_private(ips, allow_loopback=allow_loopback):
+    if (
+        not allowlisted
+        and _INGEST_BLOCK_PRIVATE
+        and not exempt
+        and _addresses_private(ips, allow_loopback=False)
+    ):
         _raise_private_host_error(host, allow_loopback)
 
     # Prefer an IPv4 answer when the host has both families: pods commonly
@@ -429,6 +626,8 @@ def _raise_private_host_error(host: str, allow_loopback: bool) -> None:
     if allow_loopback:
         raise ValueError(
             f"URL host '{host}' resolves to a private/internal address "
-            f"(INGEST_BLOCK_PRIVATE_HOSTS=true; add it to INGEST_ALLOW_HOSTS to permit)"
+            f"(INGEST_BLOCK_PRIVATE_HOSTS=true; loopback is allowed only for this deployment's "
+            f"own media surface — MEDIA_BASE_URL origin + /api/datasets/<name>/files/<path>; "
+            f"add it to INGEST_ALLOW_HOSTS to permit)"
         )
     raise ValueError(f"URL host '{host}' resolves to a private/internal address (INGEST_BLOCK_PRIVATE_HOSTS=true)")

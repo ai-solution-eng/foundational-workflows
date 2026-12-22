@@ -1,7 +1,22 @@
 {{- if .Values.metrics.serviceMonitor }}
 # Prometheus Operator ServiceMonitor scraping the API container's /metrics.
-# With security.metricsAuth on, set metrics.serviceMonitorBearerSecret (+
-# …SecretKey) so the scraper presents the API key as its bearer token.
+# With security.metricsAuth on the scraper must present an API key:
+#   * metrics.serviceMonitorBearerSecret (+ …SecretKey) wins when set;
+#   * otherwise the chart wires the deployment's own RAG_API_KEY source
+#     automatically (security.existingSecret / existingSecretApiKey, else the
+#     chart-managed <deployment.name>-model-keys / RAG_API_KEY), so turning
+#     metricsAuth on never breaks the scrape.
+{{- $bearerSecret := .Values.metrics.serviceMonitorBearerSecret | default "" }}
+{{- $bearerKey := .Values.metrics.serviceMonitorBearerSecretKey | default "RAG_API_KEY" }}
+{{- if and (not $bearerSecret) .Values.security.metricsAuth }}
+{{-   if .Values.security.existingSecret }}
+{{-     $bearerSecret = .Values.security.existingSecret }}
+{{-     $bearerKey = .Values.security.existingSecretApiKey }}
+{{-   else }}
+{{-     $bearerSecret = printf "%s-model-keys" .Values.deployment.name }}
+{{-     $bearerKey = "RAG_API_KEY" }}
+{{-   end }}
+{{- end }}
 apiVersion: monitoring.coreos.com/v1
 kind: ServiceMonitor
 metadata:
@@ -10,7 +25,7 @@ metadata:
   labels:
     app: {{ .Values.deployment.appName }}
 spec:
-  # Only the API Service: both Services carry app: rag-mcp-server, but the MCP
+  # Only the API Service: both Services carry app: <appName>, but the MCP
   # Service has no "http" port and the sidecar serves no /metrics.
   selector:
     matchLabels:
@@ -20,9 +35,9 @@ spec:
     - port: http
       path: /metrics
       interval: {{ .Values.metrics.interval | quote }}
-      {{- if .Values.metrics.serviceMonitorBearerSecret }}
+      {{- if $bearerSecret }}
       bearerTokenSecret:
-        name: {{ .Values.metrics.serviceMonitorBearerSecret }}
-        key: {{ .Values.metrics.serviceMonitorBearerSecretKey }}
+        name: {{ $bearerSecret }}
+        key: {{ $bearerKey }}
       {{- end }}
 {{- end }}

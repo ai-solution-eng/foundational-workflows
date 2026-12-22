@@ -76,9 +76,9 @@ two-connection pattern). Adapt the prefixes below to whatever your client's tool
   demand, or applied in a turn with no gateway tool evidence). Use `"fail"` when the
   procedure did not work, not when you merely did not finish. A playbook that is never scored
   stays `unproven` (confidence 0.0); the counter is what separates a procedure that has worked
-  from one that has not. A shared playbook may be scored by any caller who can READ the shared
-  store (the narrow score/emit allowance); a custom playbook dataset needs normal write access
-  on it.
+  from one that has not. A shared playbook may be scored by any caller who can READ the deployment default
+  playbook store (the narrow read-to-score allowance); emitting or superseding a playbook — and
+  any write to a custom playbook dataset — needs normal write access on it.
 - **Shared playbooks are merged in.** `recall_playbooks` reads your personal playbooks
   *and* the team playbook dataset when the deployment configures one, annotating every
   record with `scope` (`personal` | `shared`) and `dataset`; identical procedures are
@@ -141,8 +141,8 @@ not a filter.
   session's stored history.
 - `delete_memory` finds each id in whichever scope owns it (personal memory or the playbook
   store, shared first) and requires the NORMAL write gate on that scope: the narrow
-  score/emit allowance lets any reader score a shared playbook but does NOT allow deleting
-  it — shared-playbook deletion needs write/admin access on the shared dataset.
+  read-to-score allowance lets any reader score an existing shared playbook but does NOT allow
+  emitting, superseding or deleting it — those need write/admin access on the shared dataset.
   `forget_session` and `consolidate_memories` are personal-memory only: they never edit,
   archive, or delete shared playbooks.
 - **Curation and reset of the shared store are operator/admin actions, not agent tools.**

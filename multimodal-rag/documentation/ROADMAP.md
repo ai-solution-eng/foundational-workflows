@@ -98,9 +98,9 @@ Status: proposal, not committed scope. Authored 2026-08-31, after the v3.0.0 sec
 - Password: exports strip `password_hash`, so `import` accepts an optional `password=` to protect the restored dataset (unset → unprotected, stated in the response).
 - CronJob follow-up: `backups.retentionDays` to prune old exports.
 
-**Files.** `api_server.py` (endpoint + SSE progress like batch jobs), `dataset_manager.py` (unpack/restore helper), backup CronJob template, docs.
+**Files.** `api_server.py` (endpoint + polled job status like batch jobs), `dataset_manager.py` (unpack/restore helper), backup CronJob template, docs.
 
-**Effort.** S/M — the heavy lifting (recreate, S3 client, SSE job status) already exists.
+**Effort.** S/M — the heavy lifting (recreate, S3 client, polled job status) already exists.
 
 ---
 
@@ -125,7 +125,7 @@ Status: proposal, not committed scope. Authored 2026-08-31, after the v3.0.0 sec
 
 **Design.** Three tools, same header-based identity resolution as `add_memory`/`search_memory` (memory headers only ever resolve inside memory tools):
 
-- `delete_memory(memory_ids: list[str])` — explicit ids; `search_memory` results gain the point `id` so the agent can echo it back. No query-directed deletion in v1 (an LLM deleting by similarity is too trigger-happy); ids-only is auditable.
+- `delete_memory(memory_ids: list[str])` — explicit ids; `search_memory` results carry the Qdrant point id as `memory_id` (and `list_memories` lists it) so the agent can echo it back. No query-directed deletion in v1 (an LLM deleting by similarity is too trigger-happy); ids-only is auditable.
 - `list_memories(limit, kind?, tags?)` — filtered scroll (`memory_kind != session_history` unless requested); returns id, ts, kind, tags, first ~200 chars.
 - `forget_session(session_id)` — reuses the session-history filter to wipe a session's stored history.
 

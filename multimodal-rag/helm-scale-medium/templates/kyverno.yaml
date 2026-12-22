@@ -1,3 +1,6 @@
+{{- /* 2026-12-21 audit: honor ezua.enabled — the vendor-label ClusterPolicy is
+       an EzUA app-catalog hook; a non-EzUA install must not get it. */ -}}
+{{- if .Values.ezua.enabled }}
 apiVersion: kyverno.io/v1
 kind: ClusterPolicy
 metadata:
@@ -24,3 +27,4 @@ spec:
             labels:
               "hpe-ezua/type": vendor-service
               "hpe-ezua/app": {{ .Chart.Name }}
+{{- end }}

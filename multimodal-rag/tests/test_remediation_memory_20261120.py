@@ -622,7 +622,10 @@ def test_p1_5_expired_empty_short_term_dataset_is_reclaimed():
     coll = _FakeCollection([_pt(NOW - 10, "p1")])
     dm = _DmStub({"ds": _stm_meta()}, {"ds": coll})
 
-    result = reap_dataset(dm, "ds", NOW)
+    # Phase-2 deletion is OPT-IN (audit 2026-12-21 H1): these gate tests pass
+    # the opt-in explicitly; the default-off contract is pinned in
+    # tests/test_audit_2026_12_21_perf_storage.py.
+    result = reap_dataset(dm, "ds", NOW, delete_expired_datasets=True)
 
     assert result.selected is True
     assert result.reaped == 1
@@ -636,7 +639,7 @@ def test_p1_5_empty_expired_dataset_is_reclaimed_even_without_new_points():
     this sweep finds nothing to reap but must still reclaim the dataset."""
     coll = _FakeCollection([])
     dm = _DmStub({"ds": _stm_meta()}, {"ds": coll})
-    result = reap_dataset(dm, "ds", NOW)
+    result = reap_dataset(dm, "ds", NOW, delete_expired_datasets=True)
     assert result.scanned == 0
     assert result.dataset_delete == "deleted"
     assert dm.deleted_datasets == ["ds"]
@@ -646,7 +649,7 @@ def test_p1_5_non_expired_dataset_is_never_deleted():
     """The never-delete-a-dataset invariant for NON-expired datasets."""
     coll = _FakeCollection([_pt(NOW - 10, "p1")])
     dm = _DmStub({"ds": _stm_meta(created=_aware_iso(NOW - 60))}, {"ds": coll})
-    result = reap_dataset(dm, "ds", NOW)
+    result = reap_dataset(dm, "ds", NOW, delete_expired_datasets=True)
     assert result.reaped == 1
     assert result.dataset_delete is None
     assert dm.deleted_datasets == []
@@ -657,7 +660,7 @@ def test_p1_5_expired_but_non_empty_dataset_is_kept():
     nominal expiry) keeps the dataset until it is provably empty."""
     coll = _FakeCollection([_pt(NOW - 10, "gone"), _pt(NOW + 10**6, "alive")])
     dm = _DmStub({"ds": _stm_meta()}, {"ds": coll})
-    result = reap_dataset(dm, "ds", NOW)
+    result = reap_dataset(dm, "ds", NOW, delete_expired_datasets=True)
     assert result.reaped == 1
     assert result.dataset_delete is None
     assert dm.deleted_datasets == []
@@ -668,7 +671,7 @@ def test_p1_5_normal_dataset_with_a_lifetime_is_never_deleted():
     dataset with a lifetime is swept for points but never deleted."""
     coll = _FakeCollection([_pt(NOW - 10, "p1")])
     dm = _DmStub({"ds": _stm_meta(kind=None)}, {"ds": coll})
-    result = reap_dataset(dm, "ds", NOW)
+    result = reap_dataset(dm, "ds", NOW, delete_expired_datasets=True)
     assert result.reaped == 1
     assert result.dataset_delete is None
     assert dm.deleted_datasets == []
@@ -682,7 +685,7 @@ def test_p1_5_unprovable_emptiness_keeps_the_dataset():
 
     coll = _NoCountColl([_pt(NOW - 10, "p1")])
     dm = _DmStub({"ds": _stm_meta()}, {"ds": coll})
-    result = reap_dataset(dm, "ds", NOW)
+    result = reap_dataset(dm, "ds", NOW, delete_expired_datasets=True)
     assert result.reaped == 1
     assert result.dataset_delete is None
     assert dm.deleted_datasets == []
@@ -697,7 +700,7 @@ def test_p1_5_count_probe_failure_keeps_the_dataset():
 
     coll = _BrokenCountColl([_pt(NOW - 10, "p1")])
     dm = _DmStub({"ds": _stm_meta()}, {"ds": coll})
-    result = reap_dataset(dm, "ds", NOW)
+    result = reap_dataset(dm, "ds", NOW, delete_expired_datasets=True)
     assert result.dataset_delete is None
     assert dm.deleted_datasets == []
 
@@ -705,7 +708,7 @@ def test_p1_5_count_probe_failure_keeps_the_dataset():
 def test_p1_5_truncated_sweep_defers_the_reclaim():
     coll = _FakeCollection([_pt(NOW - 10, f"p{i}") for i in range(5)])
     dm = _DmStub({"ds": _stm_meta()}, {"ds": coll})
-    result = reap_dataset(dm, "ds", NOW, batch_size=1, max_batches=2)
+    result = reap_dataset(dm, "ds", NOW, batch_size=1, max_batches=2, delete_expired_datasets=True)
     assert result.truncated is True
     assert result.dataset_delete is None
     assert dm.deleted_datasets == []
@@ -719,7 +722,7 @@ def test_p1_5_failed_delete_defers_the_reclaim():
 
     coll = _FlakyColl([_pt(NOW - 10, "p1")])
     dm = _DmStub({"ds": _stm_meta()}, {"ds": coll})
-    result = reap_dataset(dm, "ds", NOW)
+    result = reap_dataset(dm, "ds", NOW, delete_expired_datasets=True)
     assert result.delete_failures == 1
     assert result.dataset_delete is None
     assert dm.deleted_datasets == []
@@ -730,7 +733,7 @@ def test_p1_5_dry_run_reports_would_delete_and_deletes_nothing():
     it reports "would-delete" without deleting anything."""
     coll = _FakeCollection([])  # points were reaped by an earlier tick
     dm = _DmStub({"ds": _stm_meta()}, {"ds": coll})
-    result = reap_dataset(dm, "ds", NOW, dry_run=True)
+    result = reap_dataset(dm, "ds", NOW, dry_run=True, delete_expired_datasets=True)
     assert result.dataset_delete == "would-delete"
     assert dm.deleted_datasets == []
     assert any("WOULD be deleted" in n for n in result.notes)
@@ -742,7 +745,7 @@ def test_p1_5_dry_run_with_live_points_reports_nothing():
     against the CURRENT state, dry run or not)."""
     coll = _FakeCollection([_pt(NOW - 10, "p1")])
     dm = _DmStub({"ds": _stm_meta()}, {"ds": coll})
-    result = reap_dataset(dm, "ds", NOW, dry_run=True)
+    result = reap_dataset(dm, "ds", NOW, dry_run=True, delete_expired_datasets=True)
     assert result.reaped == 1
     assert result.dataset_delete is None
     assert dm.deleted_datasets == []
@@ -752,7 +755,7 @@ def test_p1_5_manager_without_delete_dataset_keeps_the_dataset():
     coll = _FakeCollection([_pt(NOW - 10, "p1")])
     dm = _DmStub({"ds": _stm_meta()}, {"ds": coll})
     dm.delete_dataset = None  # type: ignore[method-assign]  # the door is absent
-    result = reap_dataset(dm, "ds", NOW)
+    result = reap_dataset(dm, "ds", NOW, delete_expired_datasets=True)
     assert result.dataset_delete is None
     assert dm.deleted_datasets == []
     assert result.errors == [], "a missing manager door is fail-closed, not a hard failure"

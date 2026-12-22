@@ -12,8 +12,9 @@ Tests cover:
   * the deny classes on literal IPs and on monkeypatched resolutions —
     loopback / RFC1918 / link-local+metadata / unspecified / multicast /
     reserved / ULA, plus ``localhost``, and fail-closed on unresolved hosts;
-  * the media variant's loopback allowance (clients hand the server's own
-    media URLs back);
+  * the media variant's own-media-surface loopback allowance (only the
+    server's media file-serving shape on its own origin/default port — an
+    arbitrary loopback address/port is refused);
   * ``INGEST_ALLOW_HOSTS`` authority (listed ⇒ allowed despite private,
     unlisted ⇒ rejected) and the legacy disable switch;
   * the pin itself: single resolution (the TOCTOU property, asserted by
@@ -51,6 +52,7 @@ def _clean_policy_env(monkeypatch):
     regardless of the ambient environment."""
     monkeypatch.setattr(up, "_INGEST_ALLOW_HOSTS", ())
     monkeypatch.setattr(up, "_INGEST_BLOCK_PRIVATE", True)
+    monkeypatch.delenv("MEDIA_BASE_URL", raising=False)
     for name in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"):
         monkeypatch.delenv(name, raising=False)
     yield
@@ -91,11 +93,24 @@ def test_ingest_policy_allows_public_literals(url):
     up._check_url_policy(url)  # must not raise
 
 
-def test_media_policy_allows_loopback_blocks_rest():
-    # clients legitimately hand back the server's own media URLs
+def test_media_policy_allows_only_own_media_loopback():
+    # clients legitimately hand back the server's own media URLs — the media
+    # file-serving shape on the API default port (MEDIA_BASE_URL unset, local
+    # dev).  Audit 2026-12-21 sec-code #4: the old blanket loopback allowance
+    # admitted ANY loopback address/port and localhost for any path.
     up._check_media_url_policy("http://localhost:8000/api/datasets/d/files/a.jpg?token=t")
-    up._check_media_url_policy("http://127.0.0.1:8000/x.jpg")
-    up._check_media_url_policy("http://[::1]:8000/x.jpg")
+    up._check_media_url_policy("http://127.0.0.1:8000/api/datasets/d/files/a.jpg?token=t")
+    up._check_media_url_policy("http://[::1]:8000/api/datasets/d/files/a.jpg?token=t")
+    # arbitrary loopback path / port / non-media route → REFUSED
+    with pytest.raises(ValueError):
+        up._check_media_url_policy("http://127.0.0.1:8000/x.jpg")
+    with pytest.raises(ValueError):
+        up._check_media_url_policy("http://127.0.0.1:6379/api/datasets/d/files/a.jpg")
+    with pytest.raises(ValueError):
+        up._check_media_url_policy("http://localhost:8000/healthz")
+    with pytest.raises(ValueError):
+        up._check_media_url_policy("http://127.0.0.1:8000/api/datasets/d/files/../../admin")
+    # non-loopback private ranges stay blocked
     with pytest.raises(ValueError):
         up._check_media_url_policy("http://10.1.2.3/x.jpg")
     with pytest.raises(ValueError):
@@ -323,21 +338,30 @@ def test_pin_rejects_unresolved_and_bad_schemes():
 
 _JPEG = b"\xff\xd8\xff\xe0" + b"JFIF-payload" * 8
 
+#: The media file-serving path shape the server mints (api_serve_file):
+#: loopback is allowed for query-time media fetch ONLY on this shape.
+_MEDIA_PATH = "/api/datasets/ds/files"
+
 
 class _Handler(BaseHTTPRequestHandler):
     def do_GET(self):
-        if self.path == "/direct.jpg":
-            self._serve(_JPEG, "image/jpeg")
-        elif self.path == "/redirect-ok":
-            self._redirect("/direct.jpg")
-        elif self.path == "/redirect-private":
-            self._redirect("http://10.9.9.9/x.jpg")
-        elif self.path == "/redirect-metadata":
-            self._redirect("http://169.254.169.254/latest/meta-data/")
-        elif self.path == "/redirect-loop":
-            self._redirect("/redirect-loop")
-        elif self.path == "/download.bin":
+        path = self.path.split("?", 1)[0]
+        if path == "/download.bin":
             self._serve(b"DOWNLOADBODY" * 10, "application/octet-stream")
+        elif path == "/direct.jpg":
+            self._serve(_JPEG, "image/jpeg")
+        elif path == "/redirect-ok":
+            self._redirect("/direct.jpg")
+        elif path == f"{_MEDIA_PATH}/direct.jpg":
+            self._serve(_JPEG, "image/jpeg")
+        elif path == f"{_MEDIA_PATH}/redirect-ok":
+            self._redirect(f"{_MEDIA_PATH}/direct.jpg")
+        elif path == f"{_MEDIA_PATH}/redirect-private":
+            self._redirect("http://10.9.9.9/x.jpg")
+        elif path == f"{_MEDIA_PATH}/redirect-metadata":
+            self._redirect("http://169.254.169.254/latest/meta-data/")
+        elif path == f"{_MEDIA_PATH}/redirect-loop":
+            self._redirect(f"{_MEDIA_PATH}/redirect-loop")
         else:
             self.send_response(404)
             self.end_headers()
@@ -367,21 +391,24 @@ def loopback_server():
     srv.shutdown()
 
 
-def test_media_fetch_pins_and_follows_validated_redirects(loopback_server):
+def test_media_fetch_pins_and_follows_validated_redirects(loopback_server, monkeypatch):
     from multimodal_rag.rag_system import _afetch_media_bytes
 
-    assert asyncio.run(_afetch_media_bytes(f"{loopback_server}/direct.jpg")) == _JPEG
+    # The loopback test server IS the deployment's own media origin here.
+    monkeypatch.setenv("MEDIA_BASE_URL", loopback_server)
+    assert asyncio.run(_afetch_media_bytes(f"{loopback_server}{_MEDIA_PATH}/direct.jpg")) == _JPEG
     # a redirect is just another remote fetch: re-validated + pinned
-    assert asyncio.run(_afetch_media_bytes(f"{loopback_server}/redirect-ok")) == _JPEG
+    assert asyncio.run(_afetch_media_bytes(f"{loopback_server}{_MEDIA_PATH}/redirect-ok")) == _JPEG
 
 
-@pytest.mark.parametrize("path", ["/redirect-private", "/redirect-metadata"])
-def test_media_fetch_refuses_redirect_into_private_space(loopback_server, path):
+@pytest.mark.parametrize("path", [f"{_MEDIA_PATH}/redirect-private", f"{_MEDIA_PATH}/redirect-metadata"])
+def test_media_fetch_refuses_redirect_into_private_space(loopback_server, path, monkeypatch):
     """Blind follow_redirects never re-checked a hop's target — a public
     media URL could bounce the fetch into private/metadata space.  Each hop
     is now validated (the same hole the searxng port closed)."""
     from multimodal_rag.rag_system import _afetch_media_bytes
 
+    monkeypatch.setenv("MEDIA_BASE_URL", loopback_server)
     with pytest.raises(ValueError):
         asyncio.run(_afetch_media_bytes(f"{loopback_server}{path}"))
 
@@ -392,8 +419,9 @@ def test_media_fetch_redirect_cap(loopback_server, monkeypatch):
     monkeypatch.setattr(rs, "_MEDIA_MAX_REDIRECTS", 3)
     from multimodal_rag.rag_system import _afetch_media_bytes
 
+    monkeypatch.setenv("MEDIA_BASE_URL", loopback_server)
     with pytest.raises(ValueError, match="redirect"):
-        asyncio.run(_afetch_media_bytes(f"{loopback_server}/redirect-loop"))
+        asyncio.run(_afetch_media_bytes(f"{loopback_server}{_MEDIA_PATH}/redirect-loop"))
 
 
 def test_ingest_download_refuses_loopback(loopback_server):
@@ -434,13 +462,14 @@ def test_ingest_download_end_to_end_via_allowlisted_private_target(loopback_serv
         up._INGEST_ALLOW_HOSTS = ()
 
 
-def test_probe_classifies_and_refuses_private(loopback_server):
+def test_probe_classifies_and_refuses_private(loopback_server, monkeypatch):
     from multimodal_rag.mcp_server import _probe_remote_media_type
 
-    assert _probe_remote_media_type(f"{loopback_server}/direct.jpg") == "image"
+    monkeypatch.setenv("MEDIA_BASE_URL", loopback_server)
+    assert _probe_remote_media_type(f"{loopback_server}{_MEDIA_PATH}/direct.jpg") == "image"
     # redirect followed through the pin
-    assert _probe_remote_media_type(f"{loopback_server}/redirect-ok") == "image"
+    assert _probe_remote_media_type(f"{loopback_server}{_MEDIA_PATH}/redirect-ok") == "image"
     # a private literal is refused INSIDE the probe (best-effort → None,
     # no fetch ever happened)
     assert _probe_remote_media_type("http://10.1.2.3/x.jpg") is None
-    assert _probe_remote_media_type(f"{loopback_server}/redirect-private") is None
+    assert _probe_remote_media_type(f"{loopback_server}{_MEDIA_PATH}/redirect-private") is None

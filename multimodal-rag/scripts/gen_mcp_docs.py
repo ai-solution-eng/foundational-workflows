@@ -35,7 +35,9 @@ NEEDS_COLUMNS: dict[str, tuple[str, str]] = {
     "select_dataset": ("yes", "if protected"),
     "deselect_dataset": ("yes", "—"),
     "create_short_term_memory": ("no", "never"),
-    "end_short_term_memory": ("no", "—"),
+    # end_short_term_memory names the dataset explicitly (required arg); a
+    # password is only needed when the dataset carries a hand-set one.
+    "end_short_term_memory": ("yes", "if protected"),
     "memory_status": ("no", "—"),
     "set_memory_dataset": ("no", "—"),
     # Shared playbooks (Feature A): like set_memory_dataset, the optional

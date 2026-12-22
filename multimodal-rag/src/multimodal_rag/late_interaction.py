@@ -61,11 +61,17 @@ per-document cost of the token matrices from token counts and dimension —
 the multiplier is arithmetic, not a constant to believe.
 """
 
+import hashlib
+import itertools
 import json
 import logging
 import os
+import threading
 import urllib.error
 import urllib.request
+import weakref
+from array import array
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -96,6 +102,12 @@ TOKEN_EMBEDDER_MAX_TOKENS_ENV = "RAG_LATE_MAX_TOKENS"  # env-var NAME (not a cre
 TOKEN_EMBEDDER_RESPONSE_BYTES_ENV = (
     "RAG_LATE_EMBED_RESPONSE_BYTES_MAX"  # env-var NAME (not a credential) # secret-scan:allow
 )
+
+#: Env var bounding the in-process query token-matrix LRU (perf audit
+#: 2026-12-21, M4).  0 disables the cache; blank/invalid falls back to default.
+# nosemgrep: AEGIS-SAST-015 — env-var NAME, not a credential
+QUERY_TOKEN_CACHE_ENTRIES_ENV = "RAG_LATE_QUERY_CACHE_ENTRIES"  # env-var NAME (not a credential) # secret-scan:allow
+LATE_QUERY_CACHE_ENTRIES_DEFAULT = 256
 
 #: Default tokens kept per document matrix.  512 tokens at the module-default
 #: dim 4096 is 8 MiB per sidecar point; 2048 tokens is 32 MiB - at Qdrant's
@@ -391,6 +403,151 @@ def embedder_label(embedder: TokenEmbedder) -> str:
     return type(embedder).__name__
 
 
+# -- Query token-embedding cache (perf audit 2026-12-21, M4) -------------------
+#
+# Before this cache every late-interaction rerank re-embedded the query text
+# synchronously: the same repeated query (agent retries, probes across turns,
+# several sessions asking the same thing of one shared dataset) paid a full
+# token-embedder HTTP round trip every time.  Keyed on the token-embedder
+# IDENTITY (model@endpoint for HttpTokenEmbedder; class + per-instance token
+# for unlabelled embedders so two distinct instances of one class can never
+# collide) plus sha256(query text): a model/endpoint change cannot serve a
+# stale matrix.  Matrices are packed as array("f") (+ shape) like the
+# query-vector caches in embed_batcher.py / mcp_server.py: a 32 x 4096 matrix
+# is ~512 KiB at rest instead of ~4 MiB as boxed Python floats.
+#
+# Bounded LRU via OrderedDict; RAG_LATE_QUERY_CACHE_ENTRIES (default 256; 0
+# disables).  Failures are NEVER cached and propagate unchanged, so callers
+# keep their existing fail-open-to-dense handling.
+
+_QUERY_TOKEN_CACHE_LOCK = threading.Lock()
+# (embedder_identity, sha256(text)) -> (rows, dim, flat array("f"))
+_QUERY_TOKEN_CACHE: "OrderedDict[tuple[str, str], tuple[int, int, array]]" = OrderedDict()
+# Unlabelled embedders get a stable per-instance token; WeakKeyDictionary so a
+# garbage-collected instance never pins a key or a cache entry.
+_EMBEDDER_INSTANCE_TOKENS: "weakref.WeakKeyDictionary[Any, int]" = weakref.WeakKeyDictionary()
+_EMBEDDER_INSTANCE_COUNTER = itertools.count(1)
+
+
+def query_token_cache_max() -> int:
+    """Max cached query token matrices (``RAG_LATE_QUERY_CACHE_ENTRIES``).
+
+    Default 256.  ``0`` disables the cache; a blank, unparseable or negative
+    value falls back to the default rather than breaking late interaction.
+    """
+    raw = (os.environ.get(QUERY_TOKEN_CACHE_ENTRIES_ENV) or "").strip()
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return LATE_QUERY_CACHE_ENTRIES_DEFAULT
+    return value if value >= 0 else LATE_QUERY_CACHE_ENTRIES_DEFAULT
+
+
+def _embedder_cache_identity(embedder: TokenEmbedder) -> str:
+    """Stable cache identity for *embedder*: model@endpoint, else class+instance.
+
+    HttpTokenEmbedder.label() is "model@endpoint" and is identical across the
+    per-query resolve_token_embedder() instances, which is what lets the cache
+    hit at all in production.  An embedder without a label gets a per-instance
+    token so two instances of the same class (test fakes, custom adapters)
+    cannot serve each other staler matrices.
+    """
+    label = getattr(embedder, "label", None)
+    if callable(label):
+        try:
+            text = str(label())
+        except Exception:
+            text = ""
+        if text:
+            return text
+    try:
+        with _QUERY_TOKEN_CACHE_LOCK:
+            token = _EMBEDDER_INSTANCE_TOKENS.get(embedder)
+            if token is None:
+                token = next(_EMBEDDER_INSTANCE_COUNTER)
+                _EMBEDDER_INSTANCE_TOKENS[embedder] = token
+        return f"{type(embedder).__module__}.{type(embedder).__qualname__}#{token}"
+    except TypeError:  # unhashable / not weak-referenceable: identity by type only
+        return f"{type(embedder).__module__}.{type(embedder).__qualname__}"
+
+
+def _query_token_cache_key(embedder: TokenEmbedder, text: str) -> tuple[str, str]:
+    return (_embedder_cache_identity(embedder), hashlib.sha256(text.encode("utf-8")).hexdigest())
+
+
+def _pack_token_matrix(matrix: list[list[float]]) -> tuple[int, int, array]:
+    rows = len(matrix)
+    dim = len(matrix[0]) if rows else 0
+    flat = array("f")
+    for row in matrix:
+        flat.extend(float(v) for v in row)
+    return rows, dim, flat
+
+
+def _unpack_token_matrix(entry: tuple[int, int, array]) -> list[list[float]]:
+    rows, dim, flat = entry
+    if rows == 0:
+        return []
+    return [list(flat[row * dim : (row + 1) * dim]) for row in range(rows)]
+
+
+def clear_query_token_cache() -> None:
+    """Drop every cached query token matrix (tests / embedder hot-reload)."""
+    with _QUERY_TOKEN_CACHE_LOCK:
+        _QUERY_TOKEN_CACHE.clear()
+        _EMBEDDER_INSTANCE_TOKENS.clear()
+
+
+def embed_query_tokens(embedder: TokenEmbedder, texts: list[str]) -> list[list[list[float]]]:
+    """Token matrices for QUERY *texts*, served from a bounded in-process LRU.
+
+    Same contract as ``embedder.embed_tokens(texts)``: one matrix per input,
+    in input order.  Cache HITS are answered from memory; only the MISSES reach
+    the embedder, in ONE batched call.  A failure from the embedder is never
+    cached and propagates unchanged (callers fail open to their dense+BM25
+    result).  An empty matrix is a legal answer and is cached as such.
+    """
+    if not texts:
+        return []
+    normalized = [str(text) for text in texts]
+    max_entries = query_token_cache_max()
+    results: list[list[list[float]] | None] = [None] * len(normalized)
+    missing_positions: list[int] = []
+    missing_texts: list[str] = []
+    missing_keys: list[tuple[str, str]] = []
+    for index, text in enumerate(normalized):
+        key = _query_token_cache_key(embedder, text)
+        hit: tuple[int, int, array] | None = None
+        if max_entries > 0:
+            with _QUERY_TOKEN_CACHE_LOCK:
+                hit = _QUERY_TOKEN_CACHE.get(key)
+                if hit is not None:
+                    _QUERY_TOKEN_CACHE.move_to_end(key)
+        if hit is not None:
+            results[index] = _unpack_token_matrix(hit)
+        else:
+            missing_positions.append(index)
+            missing_texts.append(text)
+            missing_keys.append(key)
+    if missing_positions:
+        fresh = list(embedder.embed_tokens(missing_texts))
+        if len(fresh) != len(missing_positions):
+            raise LateInteractionUnavailable(
+                f"token embedder returned {len(fresh)} matrices for {len(missing_positions)} queried text(s)"
+            )
+        for index, key, raw_matrix in zip(missing_positions, missing_keys, fresh):
+            matrix = [[float(v) for v in row] for row in raw_matrix]
+            results[index] = matrix
+            if max_entries > 0:
+                packed = _pack_token_matrix(matrix)
+                with _QUERY_TOKEN_CACHE_LOCK:
+                    _QUERY_TOKEN_CACHE[key] = packed
+                    _QUERY_TOKEN_CACHE.move_to_end(key)
+                    while len(_QUERY_TOKEN_CACHE) > max_entries:
+                        _QUERY_TOKEN_CACHE.popitem(last=False)
+    return results  # type: ignore[return-value]
+
+
 # -- MaxSim -------------------------------------------------------------------
 
 
@@ -535,22 +692,38 @@ def delete_late_sidecar(client: Any, main_collection: str) -> bool:
     return True
 
 
-def delete_late_sidecar_points(client: Any, main_collection: str, point_ids: list[str]) -> None:
+def delete_late_sidecar_points(
+    client: Any,
+    main_collection: str,
+    point_ids: list[str],
+    *,
+    probe: bool = True,
+) -> bool:
     """Remove *point_ids* from the sidecar (mirrors main-collection deletes).
 
     Best-effort by contract: an absent sidecar is a no-op; transport errors
     propagate so callers can decide whether to log or fail.
+
+    Returns True when the sidecar existed AND the delete was issued, False when
+    no sidecar was found (or *point_ids* was empty).  *probe* defaults to True
+    (one ``get_collection`` check per call); a caller sweeping many batches --
+    the STM reaper -- probes ONCE on its first call and passes ``probe=False``
+    for the rest, so an absent sidecar is never re-probed (perf audit
+    2026-12-21, M1).  With ``probe=False`` the collection is assumed to exist:
+    a missing one raises, which the caller records as a soft note.
     """
     if not point_ids:
-        return
+        return False
     from qdrant_client.models import PointIdsList
 
     name = sidecar_collection_name(main_collection)
-    try:
-        client.get_collection(name)
-    except Exception:
-        return
+    if probe:
+        try:
+            client.get_collection(name)
+        except Exception:
+            return False
     client.delete(name, points_selector=PointIdsList(points=list(point_ids)))
+    return True
 
 
 # -- Per-dataset state file ----------------------------------------------------

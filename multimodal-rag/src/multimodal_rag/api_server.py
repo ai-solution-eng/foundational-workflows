@@ -970,6 +970,22 @@ def _verify_media_token(dataset_name: str, rel_path: str, token: str) -> bool:
     return False
 
 
+async def _dataset_has_password(dm: DatasetManager, name: str) -> bool:
+    """Freshness-first "is this dataset password protected?" for authz.
+
+    Security decisions must not trust the 30s-TTL ``has_password`` cache
+    (audit 2026-12-21 sec-code #9): right after an admin sets a password, a
+    replica that cached a negative would skip verification.  Use
+    ``has_password_fresh`` whenever the manager provides it; fall back to
+    ``has_password`` only for manager doubles that do not implement the
+    fresh variant (tests / older stubs).
+    """
+    loop = asyncio.get_running_loop()
+    fresh = getattr(dm, "has_password_fresh", None)
+    checker = fresh if callable(fresh) else dm.has_password
+    return bool(await loop.run_in_executor(sync_pool, checker, name))
+
+
 async def _require_dataset_password(
     dm: DatasetManager,
     name: str,
@@ -982,8 +998,12 @@ async def _require_dataset_password(
     If *request* is provided, the unlock cache is also checked so that a
     previously-unlocked session can skip the password.
 
-    The blocking parts run in ``sync_pool``: the NFS meta read in
-    ``has_password``, the PBKDF2-600k hashing in ``verify_password`` (~0.2–0.5s of
+    Protection status is read with :func:`_dataset_has_password` (the
+    uncached ``has_password_fresh`` when available): this is an authz
+    decision, not a hot-path cache lookup.
+
+    The blocking parts run in ``sync_pool``: the NFS meta read, the
+    PBKDF2-600k hashing in ``verify_password`` (~0.2–0.5s of
     pure CPU), and — P1-18 (audit 2026-11-20) — the D16 selection-store
     read (an NFS json read under fcntl) and the unlock-cache Redis GET/SET
     (a 2s-timeout round trip): those ran inline on the event loop, so every
@@ -992,7 +1012,7 @@ async def _require_dataset_password(
     full-pod freeze.
     """
     loop = asyncio.get_running_loop()
-    if not await loop.run_in_executor(sync_pool, dm.has_password, name):
+    if not await _dataset_has_password(dm, name):
         return
     cid = _unlock_client_id(request) if request is not None else "unknown"
 
@@ -1848,10 +1868,8 @@ async def _api_key_auth(request: Request, call_next):
 # Security response headers (audit 2026-10-16, P2-6).
 #
 # The app shipped NO security headers at all: no MIME-sniffing protection, no
-# framing protection on the HTML pages (which embed the deployment key in a
-# meta tag when the legacy key mode is active — api_server index()), no
-# referrer policy on the media/download routes that carry a signed
-# ``?token=`` in the URL.  Those are exactly the browser-side threats the
+# framing protection on the HTML pages, no referrer policy on the
+# media/download routes that carry a signed ``?token=`` in the URL.  Those are exactly the browser-side threats the
 # file-serving code already takes seriously (it forces ``attachment`` for
 # non-media types and refuses to render SVG inline).
 #
@@ -3787,18 +3805,21 @@ async def api_admin_revoke_client(name: str):
 async def api_media_token(name: str, request: Request):
     """Mint a short-lived HMAC token for fetching this dataset's media files.
 
-    The caller must be authorised (``X-Dataset-Password`` header, the
-    ``password`` form field, or a prior ``/unlock``).  The returned token is
+    The caller must be authorised (the ``X-Dataset-Password`` header for a
+    protected dataset, or a prior ``/unlock``).  The returned token is
     dataset-scoped: it can be appended to ``?token=`` on any
     ``/api/datasets/{name}/files/...`` URL for ``MEDIA_TOKEN_TTL`` seconds,
     letting ``<img>/<video>/<audio>`` tags fetch protected media without the
     dataset password ever appearing in a URL.
+
+    The dataset password is accepted ONLY via the ``X-Dataset-Password``
+    header — a ``?password=`` query string was removed (audit 2026-12-21
+    sec-code #8: URLs leak into access logs / browser history).
     """
     dm = await get_manager_async()
-    password = request.query_params.get("password", "")
     x_password = request.headers.get("X-Dataset-Password", "")
     try:
-        await _require_dataset_password(dm, name, (x_password or password) or None, request)
+        await _require_dataset_password(dm, name, x_password or None, request)
     except FileNotFoundError:
         raise HTTPException(404, f"Dataset '{name}' not found")
     return {"token": _sign_media_token(name, "*"), "ttl_seconds": _MEDIA_TOKEN_TTL}
@@ -4608,13 +4629,22 @@ async def api_upload_file(
             resp["warnings"] = warnings
         return resp
     except ValueError as e:
+        # Caller-facing validation (e.g. "Unsupported file type: .xyz") —
+        # keep the 400 message contract.
         raise HTTPException(400, str(e))
-    except FileNotFoundError as e:
-        raise HTTPException(404, str(e))
+    except FileNotFoundError:
+        # Audit 2026-12-21 Low (sec-code #10): a missing processing input is
+        # an internal detail (can carry absolute temp paths) — log it, return
+        # a generic 404 plus a short request id for correlation.
+        req_id = uuid.uuid4().hex[:8]
+        logger.exception("Upload failed for dataset '%s': file not found (request_id=%s)", name, req_id)
+        raise HTTPException(404, f"Upload failed: required file not found (request_id={req_id})")
     except HTTPException:
         raise
-    except Exception as e:
-        raise HTTPException(500, str(e))
+    except Exception:
+        req_id = uuid.uuid4().hex[:8]
+        logger.exception("Upload failed for dataset '%s' (request_id=%s)", name, req_id)
+        raise HTTPException(500, f"Upload failed (request_id={req_id})")
     finally:
         if tmp_path:
             try:
@@ -5877,7 +5907,6 @@ def _dataset_export_stream(dm: DatasetManager, name: str):
 async def api_export_dataset(
     name: str,
     request: Request,
-    password: str = Query(""),
     x_dataset_password: str | None = Header(None, alias="X-Dataset-Password"),
 ):
     """Download a complete dataset backup as a ``.tar.gz``.
@@ -5885,14 +5914,16 @@ async def api_export_dataset(
     Contains ``meta.json`` (password hash stripped), ``documents.jsonl``
     (every Qdrant document as JSON Lines: ``{"id", "payload"}``) and
     ``files/`` (all on-disk files).  Password-protected datasets require the
-    ``X-Dataset-Password`` header or ``?password=`` query param.  Restore by
+    ``X-Dataset-Password`` header (a ``?password=`` query string is NOT
+    accepted — audit 2026-12-21 sec-code #8: the SPA sends the header, and a
+    URL-borne password lands in access logs / browser history).  Restore by
     re-adding the documents (``POST /documents``) and files
     (``POST /batch-files``), or a fresh ingest from ``files/``.
     """
     dm = await get_manager_async()
     loop = asyncio.get_running_loop()
     try:
-        await _require_dataset_password(dm, name, x_dataset_password or None or password or None, request)
+        await _require_dataset_password(dm, name, x_dataset_password or None, request)
         await loop.run_in_executor(sync_pool, dm.get_dataset, name, False)
     except FileNotFoundError:
         raise HTTPException(404, f"Dataset '{name}' not found")
@@ -6019,7 +6050,6 @@ async def api_download_documents(
     name: str,
     request: Request,
     format: str = Query("md", pattern="^(md|jsonl)$"),
-    password: str = Query(""),
     x_dataset_password: str | None = Header(None, alias="X-Dataset-Password"),
 ):
     """Download every document in a dataset as a single file (no binaries).
@@ -6028,12 +6058,13 @@ async def api_download_documents(
     document with source/page and the text; ideal for reading a memories
     dataset.  ``format=jsonl``: ``{"id", "text", "metadata"}`` per line for
     scripts/re-import.  Password-protected datasets require the
-    ``X-Dataset-Password`` header or ``?password=``.
+    ``X-Dataset-Password`` header (a ``?password=`` query string is NOT
+    accepted — audit 2026-12-21 sec-code #8).
     """
     dm = await get_manager_async()
     loop = asyncio.get_running_loop()
     try:
-        await _require_dataset_password(dm, name, x_dataset_password or password or None, request)
+        await _require_dataset_password(dm, name, x_dataset_password or None, request)
         await loop.run_in_executor(sync_pool, dm.get_dataset, name, False)
     except FileNotFoundError:
         raise HTTPException(404, f"Dataset '{name}' not found")
@@ -6074,13 +6105,15 @@ async def api_serve_file(
 ):
     """Serve a stored file from a dataset's files directory.
 
-    Accepts the password via the ``X-Dataset-Password`` header, the
-    ``password`` query parameter (for ``<img>/<video>/<audio>`` tags which
-    cannot set custom headers), or a short-lived HMAC ``token`` minted by
-    the MCP server when ``MEDIA_TOKEN_SECRET`` is configured.  The media
-    token is also accepted via ``?t=`` — LLM-generated markdown occasionally
-    truncates ``token`` to ``t``, and verifying the short alias keeps those
-    links working.
+    Accepts a short-lived HMAC ``token`` minted through an authorized call
+    (the intended credential for ``<img>/<video>/<audio>`` tags, which cannot
+    set custom headers).  The media token is also accepted via ``?t=`` —
+    LLM-generated markdown occasionally truncates ``token`` to ``t``, and
+    verifying the short alias keeps those links working.  A dataset password
+    may be presented via the ``X-Dataset-Password`` header (or the ``password``
+    query parameter for header-less media tags) — **only as proof for a
+    dataset that actually has a password**; a password string is never a
+    credential for a passwordless dataset.
 
     P0-2 (audit 2026-10-16): this route is no longer in the middleware's
     PUBLIC set — the middleware only BINDS the presented identity for it.
@@ -6092,21 +6125,28 @@ async def api_serve_file(
       2. **Media token** — a valid HMAC token still fully authorises its own
          file (the <img> flow carries no key, and the token was minted
          through an authorized call).
-      3. **Dataset password / D16 saved password / unlock cache** — the
-         original gate, unchanged.
+      3. **Authenticated identity / unconfigured deployment** — the original
+         dataset-password gate, unchanged (saved selection / supplied
+         password / unlock cache).
 
-    On an UNCONFIGURED deployment the middleware binds no identity and step
-    1 is skipped entirely: password/token-protected datasets behave exactly
-    as before (the ratified D20 posture), credential-less fetches of
-    passwordless datasets included — the legacy single-user flow, unchanged.
+    Audit 2026-12-21 Critical 1 (sec-code #1): "a password was supplied" is
+    NOT authentication.  On a KEY-CONFIGURED deployment — the D15/D17/D16/
+    OIDC/access-store/proxy registry (:func:`registry_configured`) OR the
+    single deployment key ``RAG_API_KEY`` — an anonymous/identity-less
+    request is refused (403) unless it carries a valid media token, or
+    presents the CORRECT password of a dataset that is FRESHLY confirmed
+    password-protected (:func:`_dataset_has_password`, uncached).  The
+    peer-keyed unlock cache is deliberately NOT consulted for anonymous
+    callers: on an ingress/NAT deployment it can hold a prior authenticated
+    unlock from the same socket peer, and a passwordless dataset must never
+    be anonymously fetchable at all.  A single-key deployment's valid
+    deployment key presented on the request IS an authenticated caller even
+    though the middleware binds no registry identity there.
 
-    On a CONFIGURED (multi-user) deployment a request that presents NO
-    credential at all is refused (403): the same caller is 401'd by the
-    middleware on every other dataset route, and leaving media open let an
-    unauthenticated stranger read every passwordless dataset's bytes (the
-    audit's second reproduction).  Browsers still reach this route through a
-    media token (the SPA mints one before rendering media), the dataset
-    password, or a session cookie the browser attaches automatically.
+    On an UNCONFIGURED deployment (no registry, no ``RAG_API_KEY``) the
+    middleware binds no identity and step 1 is skipped entirely:
+    credential-less fetches of passwordless datasets and the legacy
+    password/unlock flow keep the ratified D20 posture, byte-identical.
     """
     if not token and t:
         token = t
@@ -6120,20 +6160,55 @@ async def api_serve_file(
             403,
             f"Dataset '{name}' is not permitted for this API key (dataset ACLs are configured — D15).",
         )
+    # Key-configured deployment: registry (D15/D17/D16/OIDC/access-store/
+    # proxy identity) OR the single deployment key.  Only these reject an
+    # anonymous request; an unconfigured deployment keeps the legacy flow.
+    auth_required = _clients_registry.registry_configured() or bool(_RAG_API_KEY)
+    authenticated = identity is not None
+    if not authenticated and _RAG_API_KEY:
+        # Single-key deployments bind no registry identity in the middleware
+        # (its deployment-key fast path only sets one when a registry is on).
+        # A VALID deployment key presented on this request is still an
+        # authenticated caller — otherwise key-holding scripts would be
+        # treated as anonymous on the media route.
+        import secrets as _secrets
+
+        for candidate, _via in _presented_pairs(request):
+            if candidate and _secrets.compare_digest(candidate, _RAG_API_KEY):
+                authenticated = True
+                break
     presented_pw = password or x_dataset_password or None
-    if identity is None and not token and not presented_pw and _clients_registry.registry_configured():
-        raise HTTPException(
-            403,
-            "Authentication required to fetch dataset media on this deployment — present a media "
-            f"token (POST /api/datasets/{name}/media-token), the dataset password, or an "
-            "authenticated session.",
-        )
     dm = await get_manager_async()
     if token:
         # A media token fully authorises this specific file — no password check.
         if not _verify_media_token(name, filepath, token):
             raise HTTPException(403, "Invalid or expired media token")
+    elif auth_required and not authenticated:
+        # Anonymous / identity-less request on an authenticated deployment:
+        # a media token is the supported anonymous credential; a password is
+        # proof ONLY for a dataset that actually HAS one, and only when it
+        # verifies.  Never trust the peer-keyed unlock cache here.
+        if not presented_pw:
+            raise HTTPException(
+                403,
+                "Authentication required to fetch dataset media on this deployment — present a media "
+                f"token (POST /api/datasets/{name}/media-token), the dataset password of a protected "
+                "dataset, or an authenticated session.",
+            )
+        if not await _dataset_has_password(dm, name):
+            raise HTTPException(
+                403,
+                f"Dataset '{name}' is not password protected; a password is not a credential on this "
+                "deployment — present a media token or authenticate.",
+            )
+        try:
+            await _require_dataset_password(dm, name, presented_pw, request)
+        except FileNotFoundError:
+            raise HTTPException(404, f"Dataset '{name}' not found")
     else:
+        # Authenticated identity (its ACL was enforced above) or an
+        # unconfigured deployment (legacy single-user flow): the original
+        # password / D16 saved-selection / unlock-cache gate, unchanged.
         try:
             await _require_dataset_password(dm, name, presented_pw, request)
         except FileNotFoundError:
@@ -6208,13 +6283,17 @@ async def _stream_upload(file: StarletteUploadFile, dest: Any, max_bytes: int = 
     """Stream an UploadFile to *dest*, aborting once *max_bytes* is exceeded.
 
     Returns the number of bytes written.
+
+    Perf M5 (audit 2026-12-21): ``dest.write`` is a blocking write (NFS on the
+    PVC).  Each 1 MiB chunk is written via ``asyncio.to_thread`` so a slow
+    write cannot stall the event loop for every other request in the worker.
     """
     written = 0
     while chunk := await file.read(1 << 20):  # 1 MiB
         written += len(chunk)
         if max_bytes > 0 and written > max_bytes:
             raise HTTPException(413, f"Upload exceeds MAX_UPLOAD_BYTES ({max_bytes} bytes)")
-        dest.write(chunk)
+        await asyncio.to_thread(dest.write, chunk)
     return written
 
 
@@ -6442,7 +6521,12 @@ async def api_staging_upload(
             logger.debug("staging upload: cleanup failed", exc_info=True)
         if isinstance(exc, HTTPException):
             raise
-        raise HTTPException(500, f"Failed to stage uploaded file: {exc}")
+        # Audit 2026-12-21 Low (sec-code #10): never echo raw exception text
+        # (paths / NFS / upstream details) — log the detail, return a
+        # generic message plus a short request id for correlation.
+        req_id = uuid.uuid4().hex[:8]
+        logger.exception("Staging upload failed for '%s' (request_id=%s)", safe_name, req_id)
+        raise HTTPException(500, f"Failed to stage uploaded file (request_id={req_id})") from exc
 
     # Downscale oversized staged media so the MCP search_dataset tool
     # doesn't hand a multi-megabyte file to the embedder (which rejects
@@ -6451,12 +6535,14 @@ async def api_staging_upload(
     # preprocessing helpers as ingest so the staged query is bounded by
     # the same pixel / fps caps the system was designed to embed.
     # Runs in the sync thread pool because PIL / ffmpeg are blocking.
-    raw_size = dest.stat().st_size
+    # Perf M5 (audit 2026-12-21): stat() is blocking NFS I/O too — offload it
+    # so the event loop stays free while the file lands / is replaced.
+    raw_size = (await asyncio.to_thread(dest.stat)).st_size
     try:
         dest = await asyncio.get_running_loop().run_in_executor(sync_pool, _preprocess_staged_file, dest)
     except Exception:
         logger.warning("staging preprocess failed for %s", safe_name, exc_info=True)
-    preprocessed_size = dest.stat().st_size
+    preprocessed_size = (await asyncio.to_thread(dest.stat)).st_size
     if preprocessed_size != raw_size:
         logger.info(
             "staging preprocess: %s %.1f MB → %.1f MB",
@@ -6488,7 +6574,7 @@ async def api_staging_upload(
         "filename": safe_name,
         "file_url": file_url,
         "http_url": http_url,
-        "size_bytes": dest.stat().st_size,
+        "size_bytes": preprocessed_size,
         "ttl_seconds": _STAGING_TTL,
     }
 
@@ -7819,11 +7905,22 @@ async def api_import_dataset(request: Request) -> dict[str, Any]:
     except HTTPException:
         raise
     except FileExistsError as exc:
+        # Caller-actionable contract ("already exists; pass overwrite=true").
         raise HTTPException(409, str(exc))
-    except FileNotFoundError as exc:
-        raise HTTPException(404, str(exc))
+    except FileNotFoundError:
+        # Audit 2026-12-21 Low (sec-code #10): missing restore input is an
+        # internal detail (may carry an absolute staging path) — log the
+        # detail, return a generic 404 plus a short request id.
+        req_id = uuid.uuid4().hex[:8]
+        logger.exception("Import failed: required archive/file not found (request_id=%s)", req_id)
+        raise HTTPException(404, f"Import failed: required file not found (request_id={req_id})")
     except ValueError as exc:
+        # Caller-facing archive validation (bad export, unsafe member, ...).
         raise HTTPException(400, str(exc))
+    except Exception:
+        req_id = uuid.uuid4().hex[:8]
+        logger.exception("Import failed (request_id=%s)", req_id)
+        raise HTTPException(500, f"Import failed (request_id={req_id})")
     finally:
         if tmp_path is not None and not completed:
             try:
@@ -8010,10 +8107,11 @@ async def api_oidc_session(request: Request):
     preview plus the caller's own ACL datasets — exactly what the caller
     can already see via any authenticated listing; failure and absence both
     return the same anonymous shape, so it is not an oracle either).  The
-    browser homepage calls this WITHOUT its embedded key first: when the
-    auth proxy forwards the OIDC access token (or the session presents a
-    Bearer JWT), the page renders the user's identity instead of
-    embedding/using the admin key.
+    browser homepage probes this before prompting for a key: when the auth
+    proxy forwards the OIDC access token (or the browser carries an SSO
+    cookie / a stored key rides along), the page renders the user's identity;
+    no deployment key is ever embedded in the page (audit 2026-12-21
+    Critical 2).
     """
     return _oidc_session_payload(_presented_pairs(request))
 
@@ -8334,9 +8432,11 @@ async def index(request: Request = None):  # type: ignore[assignment]  # direct 
     # form's "OCR fallback" box; the weighted-RRF create default
     # (RAG_RRF_DEFAULT, chart values rag.rrfDefault) pre-fills the create
     # form's weight placeholders (absent → the page's own 1.0/1.0 defaults
-    # show); the API key (when auth is on) lets the browser keep working —
-    # the page is public by design and IS the auth boundary for browser
-    # users; direct/scripted callers still send X-RAG-Api-Key themselves.
+    # show).  NO credential is ever injected: the page is public, so an
+    # embedded key (even the legacy single-key deployment key) was readable
+    # by any plain GET / (audit 2026-12-21 Critical 2 / sec-code #2).  The SPA
+    # now always starts signed-out and prompts for the key (or uses SSO);
+    # scripted callers send X-RAG-Api-Key themselves.
     page = _HTML_INDEX
     if RAG_OCR_DEFAULT:
         page = page.replace("</head>", '<meta name="rag-ocr-default" content="true"></head>', 1)
@@ -8374,30 +8474,14 @@ async def index(request: Request = None):  # type: ignore[assignment]  # direct 
         f'<meta name="rag-unlock-ttl-max" content="{_unlock_ttl_max()}"></head>',
         1,
     )
-    # D21: when the request itself presents a resolvable JWT (browser SSO —
-    # the auth proxy forwards the access token), DO NOT embed the admin key:
-    # the page's auth header would outrank the forwarded JWT and escalate
-    # every SSO visitor to admin.  The page probes /api/oidc-session first;
-    # in SSO mode it sends no key and the forwarded JWT resolves per request.
-    # A direct call (request=None — the /manage fallback, tests) has no SSO
-    # context: presented is empty, the meta is embedded, history preserved.
-    # D23 ratified behavior (audit 2026-10-02, P1-1): the embedded key is
-    # the key-unconfigured LEGACY mode ONLY — the page is public, so an
-    # embedded master key hands full admin to anything that can reach the
-    # ClusterIP.  When multi-user key enforcement is active (D15/D17), the
-    # SPA uses its key-entry / SSO flows instead; the page renders the
-    # signed-out view and the SPA prompts for the key client-side.
-    presented = _presented_pairs(request) if request is not None else []
-    if (
-        _RAG_API_KEY
-        and not _clients_registry.registry_configured()
-        and not _oidc_session_payload(presented).get("authenticated", False)
-    ):
-        page = page.replace(
-            "</head>",
-            f'<meta name="rag-api-key" content="{html.escape(_RAG_API_KEY, quote=True)}"></head>',
-            1,
-        )
+    # Audit 2026-12-21 Critical 2 (sec-code #2): the deployment admin key
+    # (RAG_API_KEY) is NEVER embedded in the page — not even in the
+    # key-unconfigured "legacy" single-key mode the previous condition
+    # allowed.  That condition was the common base/medium/hosted-trial shape,
+    # so a plain GET / handed the master key to anyone who could reach the
+    # ClusterIP.  The SPA has no embedded-key mode any more: it probes
+    # /api/oidc-session, relies on SSO when served, and otherwise renders the
+    # sign-in card and prompts for the key client-side.
     return page
 
 
@@ -8426,11 +8510,10 @@ async def access(request: Request = None):  # type: ignore[assignment]  # FastAP
     Served public like ``/`` and ``/manage`` — the page IS its own auth
     boundary: the user pastes their OWN API key into the page, which is then
     sent as ``X-RAG-Api-Key`` on every API call the page makes.  The server
-    deliberately injects NO key meta tag here (unlike ``/``, which embeds the
-    deployment key for its operator context): under D15 the page is used with
-    per-user registry keys, and injecting any deployment key would leak
-    admin credentials onto a public page.  See ``documentation/API.md``
-    § "The /access page".
+    injects NO key meta tag on any HTML page (audit 2026-12-21 Critical 2):
+    ``/``, ``/manage`` and ``/access`` all render without credential
+    material and the page prompts for the key (or relies on SSO).  See
+    ``documentation/API.md`` § "The /access page".
 
     D23 auth gate (RAG_SSO_GATE): an unauthenticated request with no
     credential gets the minimal sign-in page instead of the access UI.
@@ -8454,6 +8537,46 @@ async def access(request: Request = None):  # type: ignore[assignment]  # FastAP
 # ---------------------------------------------------------------------------
 # CLI entry point
 # ---------------------------------------------------------------------------
+
+
+class _QueryRedactingFilter(logging.Filter):
+    """Strip the query string from uvicorn access-log request lines.
+
+    Audit 2026-12-21 sec-code #8: uvicorn's access log records the full request
+    path INCLUDING the query string, so a signed media ``?token=`` (or a
+    legacy ``?password=`` from an <img> tag) lands in pod/proxy logs.  Mutate
+    ``record.args`` (client, method, full_path, http_version, status) — the
+    default ``uvicorn.logging.AccessFormatter`` reads those args in
+    ``formatMessage``.  Only the path is kept; the query is dropped entirely.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        args = record.args
+        if isinstance(args, tuple) and len(args) >= 3:
+            path = args[2]
+            if isinstance(path, str) and "?" in path:
+                record.args = (args[0], args[1], path.split("?", 1)[0], *args[3:])
+        return True
+
+
+def _uvicorn_log_config() -> dict[str, Any]:
+    """The stock uvicorn LOGGING_CONFIG plus query-string redaction on access.
+
+    Hook for the direct/uvicorn entry point (``main()``, and the Dockerfile
+    ENTRYPOINT).  The helm charts run gunicorn with UvicornWorker, whose
+    access log is configured outside this module — see the audit report's
+    out-of-zone note.
+    """
+    import copy
+
+    from uvicorn.config import LOGGING_CONFIG
+
+    log_config: dict[str, Any] = copy.deepcopy(LOGGING_CONFIG)
+    log_config.setdefault("filters", {})["redact_query"] = {
+        "()": "multimodal_rag.api_server._QueryRedactingFilter"
+    }
+    log_config.setdefault("handlers", {}).setdefault("access", {})["filters"] = ["redact_query"]
+    return log_config
 
 
 def main():
@@ -8499,6 +8622,7 @@ def main():
         host=args.host,
         port=args.port,
         log_level=args.log_level.lower(),
+        log_config=_uvicorn_log_config(),
     )
 
 
@@ -8680,9 +8804,17 @@ def _identity_label(identity: Any) -> str:
 
 
 def _require_memory_dataset(identity: Any) -> str:
-    """The caller's bound memory dataset, or a 400 explaining how to bind one."""
+    """The caller's bound memory dataset, or a 400 explaining how to bind one.
+
+    Resolution mirrors MCP's ``_resolve_memory_dataset`` (mcp_server.py): the
+    caller's ★ binding first, then the deployment-default ``MEMORY_DATASET``
+    env.  The REST consolidation/summary routes previously passed ``None`` as
+    the fallback, so a single-user deployment configured only via
+    ``MEMORY_DATASET`` got a 400 "no memory dataset bound" while the MCP
+    tools worked (audit 2026-12-21 sec-code / feat-surface).
+    """
     try:
-        name = _access_store.memory_dataset_for(identity, None)
+        name = _access_store.memory_dataset_for(identity, os.environ.get("MEMORY_DATASET"))
     except Exception:
         name = None
     if not name:

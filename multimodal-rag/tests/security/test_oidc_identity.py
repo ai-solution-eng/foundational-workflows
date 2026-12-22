@@ -1071,21 +1071,28 @@ def test_rest_index_suppresses_admin_key_meta_for_sso_visitor(rest_client, monke
     assert 'meta name="rag-api-key"' not in r.text
 
 
-def test_rest_index_embeds_key_only_in_legacy_mode(rest_client, monkeypatch, jwks_server):
-    """D23 ratified semantics (audit 2026-10-02 P1-1): the embedded admin
-    key exists ONLY in the key-unconfigured legacy mode — no D15 registry
-    (env ACLs or the admin overlay) configured.  Legacy: meta present.
-    Any registry configuration: suppressed (read per request, no restart)."""
+def test_rest_index_never_embeds_the_deployment_key(rest_client, monkeypatch, jwks_server):
+    """Audit 2026-12-21 Critical 2 (sec-code #2): the admin key is NEVER
+    embedded in the public HTML — not even in the key-unconfigured legacy
+    single-key mode the old D23 condition allowed.  That mode is the common
+    base/medium/hosted-trial deployment shape, so a plain GET / handed the
+    master key to anyone who could reach the ClusterIP.  The SPA starts
+    signed-out and prompts for the key (or relies on SSO)."""
     _setup_key(jwks_server)  # issuer wired so the whoami probe is inert-clean
     monkeypatch.setattr(api, "_RAG_API_KEY", "deployment-admin-key")
     monkeypatch.setenv("OIDC_ISSUER", "")  # keep OIDC out of the picture
-    # Legacy mode: registry NOT configured → historical embedded-key page.
+    # Key-configured, registry OFF (the legacy single-key mode): no key.
     r = rest_client.get("/")
     assert r.status_code == 200
-    assert 'meta name="rag-api-key"' in r.text and "deployment-admin-key" in r.text
-    # Flipping on the D15 registry (the env CLIENTS registry — the knob
-    # registry_configured() actually reads) removes the key from the public
-    # page — read per request, no restart.
+    assert 'meta name="rag-api-key"' not in r.text
+    assert "deployment-admin-key" not in r.text
+    # Setting X-RAG-Api-Key / X-API-Key on the page request must not change
+    # that: the page renders no credential in ANY mode.
+    for hdr in ("X-RAG-Api-Key", "X-API-Key"):
+        r = rest_client.get("/", headers={hdr: "deployment-admin-key"})
+        assert 'meta name="rag-api-key"' not in r.text
+        assert "deployment-admin-key" not in r.text
+    # Flipping on the D15 registry keeps it absent too (read per request).
     monkeypatch.setenv(cr.CLIENTS_ENV, "alice:client-key-1")
     r = rest_client.get("/")
     assert 'meta name="rag-api-key"' not in r.text

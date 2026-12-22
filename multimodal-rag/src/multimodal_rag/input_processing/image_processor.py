@@ -86,6 +86,10 @@ class ImageProcessor:
             "text": caption or f"[Image: {Path(image_path).name}]",
             "image": data_url,
             "source": image_path,
+            # Producer marker: the data URL is already sized to this
+            # processor's max_pixels, so _resize_media_in_docs can skip the
+            # second decode/PIL-open/re-encode (and strips this key).
+            "_tier3_ready": True,
         }
 
     def process_url(self, url: str, caption: str = "") -> dict[str, Any]:
@@ -116,6 +120,7 @@ class ImageProcessor:
             "text": caption or f"[Image: {Path(src).name if src != 'data_url' else 'image'}]",
             "image": data_url,
             "source": src,
+            "_tier3_ready": True,
         }
 
     # ------------------------------------------------------------------

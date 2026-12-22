@@ -72,6 +72,15 @@ spec:
             # Never route to ourselves (would recurse).
             - name: RAG_EMBED_BATCH_URL
               value: ""
+            {{- if .Values.security.oidc.platformCa.configMapName }}
+            # Platform private-CA bundle (2026-12-21 audit): the batcher calls
+            # the embedder over HTTPS — REMOTE_CA_BUNDLE pins the CA bundle for
+            # remote model TLS (verification is ON by default; a missing bundle
+            # fails closed unless rag.remoteInsecureTls opts out; mirrors the
+            # API/MCP containers in templates/deployment.yaml).
+            - name: REMOTE_CA_BUNDLE
+              value: /etc/platform-ca/ca-certificates.crt
+            {{- end }}
             {{- range $key, $val := .Values.extraEnv }}
             - name: {{ $key }}
               value: {{ $val | quote }}
@@ -89,6 +98,11 @@ spec:
             {{- if .Values.modelSecrets.existingSecret }}
             - name: rag-model-keys-user
               mountPath: /etc/rag/model-keys-user
+              readOnly: true
+            {{- end }}
+            {{- if .Values.security.oidc.platformCa.configMapName }}
+            - name: platform-ca
+              mountPath: /etc/platform-ca
               readOnly: true
             {{- end }}
             - name: tmp
@@ -126,6 +140,14 @@ spec:
         - name: rag-model-keys-user
           secret:
             secretName: {{ .Values.modelSecrets.existingSecret }}
+        {{- end }}
+        {{- if .Values.security.oidc.platformCa.configMapName }}
+        - name: platform-ca
+          configMap:
+            name: {{ .Values.security.oidc.platformCa.configMapName }}
+            items:
+              - key: {{ .Values.security.oidc.platformCa.configMapKey | default "ca-certificates.crt" }}
+                path: ca-certificates.crt
         {{- end }}
         - name: tmp
           emptyDir: {}

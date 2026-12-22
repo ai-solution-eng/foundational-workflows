@@ -446,6 +446,10 @@ _dirty_calls: dict[Path, int] = {}
 _dirty_since: dict[Path, float] = {}
 
 _FLUSH_HOOKS_REGISTERED = False
+#: atexit is registered independently of the SIGTERM handler: a first
+#: mark_dirty from a worker thread cannot install the signal handler, and a
+#: retry from the main thread must not register atexit a second time.
+_ATEXIT_REGISTERED = False
 _flush_hook_lock = threading.Lock()
 # Serialises flushes in-process (a signal/atexit flush racing a normal one
 # must not pop the same deltas twice).  Never held across the file lock.
@@ -493,18 +497,28 @@ def _register_flush_hooks() -> None:
     atexit on the way out.
 
     Best-effort throughout: a process that cannot install a handler (signal
-    API restricted, non-main thread) simply keeps the atexit net.
+    API restricted, non-main thread) simply keeps the atexit net.  The
+    "installed" flag is set ONLY after signal.signal() succeeds: Python
+    refuses signal.signal() outside the main thread with ValueError, and the
+    first mark_dirty in production often comes from an executor thread
+    (batch ingest).  Marking the hooks installed before that attempt
+    permanently disabled the SIGTERM net even when a later main-thread
+    mark_dirty could have installed it.  A failed attempt now leaves the flag
+    false so the next call (from the main thread) retries; atexit is separate
+    and registered at most once.
     """
-    global _FLUSH_HOOKS_REGISTERED, _PREV_SIGTERM
+    global _FLUSH_HOOKS_REGISTERED, _PREV_SIGTERM, _ATEXIT_REGISTERED
     with _flush_hook_lock:
         if _FLUSH_HOOKS_REGISTERED:
             return
-        _FLUSH_HOOKS_REGISTERED = True
-
-    atexit.register(flush_if_dirty)
+        if not _ATEXIT_REGISTERED:
+            atexit.register(flush_if_dirty)
+            _ATEXIT_REGISTERED = True
 
     signum = getattr(signal, "SIGTERM", None)
     if signum is None:  # pragma: no cover - non-unix only
+        with _flush_hook_lock:
+            _FLUSH_HOOKS_REGISTERED = True
         return
 
     def _signal_flush(signum: int, frame: Any) -> None:
@@ -527,10 +541,16 @@ def _register_flush_hooks() -> None:
             logger.debug("BM25 signal re-raise for %s failed", signum, exc_info=True)
 
     try:
-        _PREV_SIGTERM = signal.getsignal(signum)
+        prev = signal.getsignal(signum)
         signal.signal(signum, _signal_flush)
     except (ValueError, OSError):  # pragma: no cover - non-main thread / restricted
+        # Do NOT set _FLUSH_HOOKS_REGISTERED: a later main-thread call can
+        # still install the handler (the atexit net is already in place).
         logger.debug("Could not install BM25 flush handler for SIGTERM", exc_info=True)
+        return
+    with _flush_hook_lock:
+        _PREV_SIGTERM = prev
+        _FLUSH_HOOKS_REGISTERED = True
 
 
 def stats_fully_absent(stats_path: Path) -> bool:

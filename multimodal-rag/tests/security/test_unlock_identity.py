@@ -41,6 +41,7 @@ def _identity_env(monkeypatch):
     monkeypatch.setattr(mcp, "_TRUST_PROXY_IDENTITY", False)
     monkeypatch.setattr(api, "_TRUST_PROXY_IDENTITY", False)
     monkeypatch.delenv("RAG_MCP_SHARED_UNLOCK", raising=False)
+    monkeypatch.delenv("RAG_ENFORCING_PROXY_SIGNAL", raising=False)
     yield
 
 
@@ -82,8 +83,12 @@ def test_mcp_direct_peer_identity_unchanged():
     assert cid == "203.0.113.7"
 
 
-def test_mcp_identity_headers_win_when_trusted():
-    headers = [(b"x-auth-request-email", b"alice@corp.example")]
+def test_mcp_identity_headers_win_when_trusted(monkeypatch):
+    """Audit sec-code #6 parity with REST: the flag alone is not enough — the
+    caller-supplied identity headers key the throttle/unlock bucket only when
+    the request carries the operator's enforcing-proxy assertion."""
+    monkeypatch.setenv("RAG_ENFORCING_PROXY_SIGNAL", "sig")
+    headers = [(b"x-auth-request-email", b"alice@corp.example"), (b"x-enforcing-proxy", b"sig")]
     mcp._TRUST_PROXY_IDENTITY = True
     try:
         assert _drive_middleware(headers=headers, client=("10.0.0.5", 1)) == "alice@corp.example"
@@ -99,10 +104,16 @@ def test_mcp_identity_headers_ignored_when_untrusted():
     assert _drive_middleware(headers=headers, client=("10.0.0.5", 1)) == "10.0.0.5"
 
 
-def test_mcp_forwarded_for_chain_used_when_trusted():
+def test_mcp_forwarded_for_chain_used_when_trusted(monkeypatch):
+    """P1-4 parity with REST: the XFF chain names no identity, so only the
+    operator signal (not a JWT the caller happens to hold) can assert it."""
+    monkeypatch.setenv("RAG_ENFORCING_PROXY_SIGNAL", "sig")
     mcp._TRUST_PROXY_IDENTITY = True
     try:
-        cid = _drive_middleware(headers=[(b"x-forwarded-for", b"203.0.113.9, 10.0.0.5")], client=("10.0.0.5", 1))
+        cid = _drive_middleware(
+            headers=[(b"x-forwarded-for", b"203.0.113.9, 10.0.0.5"), (b"x-enforcing-proxy", b"sig")],
+            client=("10.0.0.5", 1),
+        )
         assert cid == "xff:203.0.113.9,10.0.0.5"
     finally:
         mcp._TRUST_PROXY_IDENTITY = False
@@ -113,11 +124,16 @@ def test_mcp_forwarded_for_ignored_when_untrusted():
     assert _drive_middleware(headers=headers, client=("10.0.0.5", 1)) == "10.0.0.5"
 
 
-def test_mcp_identity_precedence_over_xff():
+def test_mcp_identity_precedence_over_xff(monkeypatch):
+    monkeypatch.setenv("RAG_ENFORCING_PROXY_SIGNAL", "sig")
     mcp._TRUST_PROXY_IDENTITY = True
     try:
         cid = _drive_middleware(
-            headers=[(b"x-forwarded-for", b"1.1.1.1"), (b"x-auth-request-user", b"bob")],
+            headers=[
+                (b"x-forwarded-for", b"1.1.1.1"),
+                (b"x-auth-request-user", b"bob"),
+                (b"x-enforcing-proxy", b"sig"),
+            ],
             client=("10.0.0.5", 1),
         )
         assert cid == "bob", "the provided (per-USER) identity outranks the per-IP chain"

@@ -1,11 +1,71 @@
 {{- if .Values.networkPolicy.enabled }}
-# Render guard (the promise in values.yaml networkPolicy.probeCidrs): 0.0.0.0/0
-# with an EMPTY probeExceptCidrs would admit every source on the probe ports —
-# a hollow posture — so the render FAILS instead of shipping it.
-{{- range .Values.networkPolicy.probeCidrs }}
-{{- if and (eq (toString .) "0.0.0.0/0") (not $.Values.networkPolicy.probeExceptCidrs) }}
-{{- fail (printf "networkPolicy.probeCidrs contains 0.0.0.0/0 with an empty probeExceptCidrs — that admits ALL sources on the probe ports (hollow posture). Carve the pod CIDR back out with probeExceptCidrs, or drop 0.0.0.0/0.") }}
+{{- /* Wave-2 rework (2026-12-21): normalise + validate the probe-relief lists.
+       Entries are trimmed; blank entries and non-CIDR / empty-address /
+       non-numeric-prefix values FAIL the render (an invalid ipBlock would
+       otherwise only fail at kubectl apply). The trimmed lists are what the
+       policies below render. */ -}}
+{{- $probeCidrs := list }}
+{{- $probeExcept := list }}
+{{- range $i, $raw := (.Values.networkPolicy.probeCidrs | default list) }}
+{{-   $entry := trim (toString $raw) }}
+{{-   if or (not $raw) (not $entry) }}
+{{-     fail (printf "networkPolicy.probeCidrs[%d] is empty/blank — remove the entry or set a valid CIDR (e.g. 10.0.0.1/32); blank probeCidrs entries cannot be shipped." $i) }}
+{{-   end }}
+{{-   $parts := splitList "/" $entry }}
+{{-   if ne (len $parts) 2 }}
+{{-     fail (printf "networkPolicy.probeCidrs[%d] %q is not a CIDR (expected <address>/<prefix>, e.g. 10.0.0.1/32) — the render fails so an invalid policy cannot ship." $i $entry) }}
+{{-   end }}
+{{-   $addr := trim (index $parts 0) }}
+{{-   $pfx := trim (index $parts 1) }}
+{{-   if or (not $addr) (not (regexMatch "^[0-9]+$" $pfx)) }}
+{{-     fail (printf "networkPolicy.probeCidrs[%d] %q has an empty address or non-numeric prefix — expected <address>/<prefix> (e.g. 10.0.0.1/32)." $i $entry) }}
+{{-   end }}
+{{-   if gt (int $pfx) 128 }}
+{{-     fail (printf "networkPolicy.probeCidrs[%d] %q has prefix /%s (maximum is /128)." $i $entry $pfx) }}
+{{-   end }}
+{{-   $probeCidrs = append $probeCidrs $entry }}
 {{- end }}
+{{- range $i, $raw := (.Values.networkPolicy.probeExceptCidrs | default list) }}
+{{-   $entry := trim (toString $raw) }}
+{{-   if or (not $raw) (not $entry) }}
+{{-     fail (printf "networkPolicy.probeExceptCidrs[%d] is empty/blank — remove the entry or set a valid CIDR (e.g. 10.0.0.0/16); blank probeExceptCidrs entries cannot be shipped." $i) }}
+{{-   end }}
+{{-   $parts := splitList "/" $entry }}
+{{-   if ne (len $parts) 2 }}
+{{-     fail (printf "networkPolicy.probeExceptCidrs[%d] %q is not a CIDR (expected <address>/<prefix>, e.g. 10.0.0.0/16) — the render fails so an invalid policy cannot ship." $i $entry) }}
+{{-   end }}
+{{-   $addr := trim (index $parts 0) }}
+{{-   $pfx := trim (index $parts 1) }}
+{{-   if or (not $addr) (not (regexMatch "^[0-9]+$" $pfx)) }}
+{{-     fail (printf "networkPolicy.probeExceptCidrs[%d] %q has an empty address or non-numeric prefix — expected <address>/<prefix> (e.g. 10.0.0.0/16)." $i $entry) }}
+{{-   end }}
+{{-   if gt (int $pfx) 128 }}
+{{-     fail (printf "networkPolicy.probeExceptCidrs[%d] %q has prefix /%s (maximum is /128)." $i $entry $pfx) }}
+{{-   end }}
+{{-   $probeExcept = append $probeExcept $entry }}
+{{- end }}
+# Render guard (wave-2 rework, 2026-12-21): a broad probeCidrs entry (prefix
+# shorter than /8 — 0.0.0.0/0, ::/0, 0.0.0.0/1, ... /7) with NO valid
+# probeExceptCidrs entry would admit (nearly) ALL sources on the probe ports —
+# a hollow posture — so the render FAILS instead of shipping it. Carve the pod
+# CIDR back out with at least one probeExceptCidrs entry, or drop the broad
+# CIDR. (A broad CIDR WITH an except is the documented carvable-range case.)
+{{- range $cidr := $probeCidrs }}
+{{-   $pfx := trim (index (splitList "/" $cidr) 1) }}
+{{-   $plen := int $pfx }}
+{{-   if and (lt $plen 8) (not $probeExcept) }}
+{{-     fail (printf "networkPolicy.probeCidrs %q has prefix /%d (shorter than /8) with an empty probeExceptCidrs — that admits (nearly) ALL sources on the probe ports (hollow posture). Add a valid probeExceptCidrs entry (e.g. the pod CIDR) to carve the range back out, or drop the broad probeCidrs entry." $cidr $plen) }}
+{{-   end }}
+{{- end }}
+# Render guard (wave-1 rework, 2026-12-21): an EMPTY probeCidrs list renders NO
+# ipBlock rules, so node-originated kubelet probes / kubectl port-forward are
+# denied on strict CNIs for EVERY selected workload (app, qdrant, redis,
+# embed-batcher) — pods never become Ready and port-forward stops working.
+# probeExceptCidrs alone cannot help: there is no cidr to carve from. Fail
+# closed unless the operator supplies node IPs/CIDRs or explicitly accepts the
+# risk via networkPolicy.allowNoProbeRelief: true.
+{{- if and (not $probeCidrs) (not .Values.networkPolicy.allowNoProbeRelief) }}
+{{-   fail "networkPolicy.enabled=true but networkPolicy.probeCidrs is empty: kubelet probes and kubectl port-forward originate at the NODE (not at a pod), so on CNIs that enforce ingress policy for node traffic the app/qdrant/redis/embed-batcher probes are DENIED and pods never become Ready. Set networkPolicy.probeCidrs to your node IPs/CIDRs (optionally probeExceptCidrs to carve the pod CIDR back out), or explicitly set networkPolicy.allowNoProbeRelief=true if your CNI exempts host-originated traffic or you accept the risk." }}
 {{- end }}
 # NetworkPolicy — the MCP network zone. ADDITIVE and OFF by default
 # (networkPolicy.enabled, default false): the DEFAULT render is byte-identical
@@ -103,11 +163,11 @@ spec:
           protocol: TCP
     {{- end }}
     # (iv) Node-originated kubelet health probes + `kubectl port-forward`.
-    {{- range .Values.networkPolicy.probeCidrs }}
+    {{- range $probeCidrs }}
     - from:
         - ipBlock:
             cidr: {{ . | quote }}
-            {{- with $.Values.networkPolicy.probeExceptCidrs }}
+            {{- with $probeExcept }}
             except:
               {{- toYaml . | nindent 14 }}
             {{- end }}
@@ -117,4 +177,174 @@ spec:
         - port: mcp
           protocol: TCP
     {{- end }}
+---
+# ===========================================================================
+# Co-deployed data-plane NetworkPolicies (2026-12-21 audit)
+# The app policy above selects only the API/MCP pod. Qdrant (6333/6334/6335),
+# Redis (6379) and the embed-batcher (8002) were deliberately outside every
+# selector, leaving each reachable by ANY pod in the cluster. Once
+# networkPolicy.enabled is true, these policies select them too and admit ONLY
+# the release workloads that legitimately talk to each service.
+#
+# Egress stays UNRESTRICTED (policyTypes: Ingress only): every pod still needs
+# DNS plus remote model/S3 endpoints, and a wrong egress baseline breaks
+# ingest silently. No egress policy is added, so DNS egress needs no rule.
+# ===========================================================================
+# ── Qdrant: selected + default-deny ingress ────────────────────────────────
+# Legitimate callers:
+#   * the app Deployment (API + MCP containers) — qdrant clients;
+#   * the stm-reaper CronJob — direct DatasetManager access;
+#   * the backup / watched-sources CronJobs — their wait-for-qdrant init gate
+#     probes /readyz on every peer (qdrant health endpoints are unauthenticated);
+#   * qdrant peers — raft p2p (6335) + internal HTTP/gRPC;
+#   * node-originated kubelet probes (probeCidrs; /healthz + /readyz on 6333).
+# All release workload pods carry app=<appName> (the Deployment adds
+# app.kubernetes.io/component: api; cron pods carry the bare app label), so
+# the same-namespace app=<appName> selector is EXACTLY this release's pods.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ .Values.deployment.name }}-qdrant-netpol
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app: {{ .Values.deployment.name }}-qdrant
+    "hpe-ezua/type": vendor-service
+    "hpe-ezua/app": {{ .Chart.Name }}
+spec:
+  podSelector:
+    matchLabels:
+      app: {{ .Values.deployment.name }}-qdrant
+  policyTypes:
+    - Ingress
+  ingress:
+    # (i) Qdrant peers (raft p2p 6335 + internal client/transfer traffic).
+    - from:
+        - podSelector:
+            matchLabels:
+              app: {{ .Values.deployment.name }}-qdrant
+      ports:
+        - port: 6335
+          protocol: TCP
+        - port: {{ .Values.qdrant.httpPort }}
+          protocol: TCP
+        - port: {{ .Values.qdrant.grpcPort }}
+          protocol: TCP
+    # (ii) This release's workload pods: app Deployment, stm-reaper, and the
+    #      backup/watched-sources readiness-gate init containers.
+    - from:
+        - podSelector:
+            matchLabels:
+              app: {{ .Values.deployment.appName }}
+      ports:
+        - port: {{ .Values.qdrant.httpPort }}
+          protocol: TCP
+        - port: {{ .Values.qdrant.grpcPort }}
+          protocol: TCP
+    # (iii) Node-originated kubelet probes (httpGet on the HTTP port).
+    {{- range $probeCidrs }}
+    - from:
+        - ipBlock:
+            cidr: {{ . | quote }}
+            {{- with $probeExcept }}
+            except:
+              {{- toYaml . | nindent 14 }}
+            {{- end }}
+      ports:
+        - port: {{ $.Values.qdrant.httpPort }}
+          protocol: TCP
+    {{- end }}
+{{- if and .Values.redis.enabled .Values.redis.image }}
+---
+# ── Redis: selected + default-deny ingress ─────────────────────────────────
+# Only the REST API container uses Redis (the cross-pod unlock cache; the MCP
+# sidecar and the cron jobs do not connect). NetworkPolicy is pod-level, so
+# the selector is the app Deployment pod (component: api); cron pods (bare
+# app label, no component) are NOT admitted. Node-originated liveness
+# tcpSocket probes are admitted via probeCidrs on the redis port.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ .Values.deployment.name }}-redis-netpol
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app: {{ .Values.deployment.name }}-redis
+    "hpe-ezua/type": vendor-service
+    "hpe-ezua/app": {{ .Chart.Name }}
+spec:
+  podSelector:
+    matchLabels:
+      app: {{ .Values.deployment.name }}-redis
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: {{ .Values.deployment.appName }}
+              app.kubernetes.io/component: api
+      ports:
+        - port: {{ .Values.redis.port }}
+          protocol: TCP
+    {{- range $probeCidrs }}
+    - from:
+        - ipBlock:
+            cidr: {{ . | quote }}
+            {{- with $probeExcept }}
+            except:
+              {{- toYaml . | nindent 14 }}
+            {{- end }}
+      ports:
+        - port: {{ $.Values.redis.port }}
+          protocol: TCP
+    {{- end }}
+{{- end }}
+{{- if and .Values.embedBatcher .Values.embedBatcher.enabled }}
+---
+# ── Embed-batcher: selected + default-deny ingress ─────────────────────────
+# Callers: the app Deployment's API/MCP containers (RAG_EMBED_BATCH_URL) and
+# the stm-reaper CronJob (it builds the model pack; its pod carries
+# app.kubernetes.io/component: stm-reaper). The backup/watched cron pods are
+# deliberately NOT admitted — they only call the REST API / S3.
+# Node-originated kubelet probes are admitted via probeCidrs on the port.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ .Values.deployment.name }}-embed-batcher-netpol
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app: {{ .Values.deployment.name }}-embed-batcher
+    "hpe-ezua/type": vendor-service
+    "hpe-ezua/app": {{ .Chart.Name }}
+spec:
+  podSelector:
+    matchLabels:
+      app: {{ .Values.deployment.name }}-embed-batcher
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: {{ .Values.deployment.appName }}
+              app.kubernetes.io/component: api
+        - podSelector:
+            matchLabels:
+              app: {{ .Values.deployment.appName }}
+              app.kubernetes.io/component: stm-reaper
+      ports:
+        - port: {{ .Values.embedBatcher.port }}
+          protocol: TCP
+    {{- range $probeCidrs }}
+    - from:
+        - ipBlock:
+            cidr: {{ . | quote }}
+            {{- with $probeExcept }}
+            except:
+              {{- toYaml . | nindent 14 }}
+            {{- end }}
+      ports:
+        - port: {{ $.Values.embedBatcher.port }}
+          protocol: TCP
+    {{- end }}
+{{- end }}
 {{- end }}

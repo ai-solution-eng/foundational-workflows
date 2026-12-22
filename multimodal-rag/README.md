@@ -1,6 +1,6 @@
 # Multimodal RAG
 
-An **MCP server, REST API and web frontend that ingest documents, images, video and audio into one joint multimodal vector index and retrieve over them** — shipped as three Helm charts for HPE Private Cloud AI: `rag-mcp-server` 6.4.0 (single replica, the default), `rag-mcp-scale-medium` 6.4.0 and `rag-mcp-scale-large` 6.4.0.
+An **MCP server, REST API and web frontend that ingest documents, images, video and audio into one joint multimodal vector index and retrieve over them** — shipped as three Helm charts for HPE Private Cloud AI: `rag-mcp-server` 7.2.0 (single replica, the default), `rag-mcp-scale-medium` 7.2.0 and `rag-mcp-scale-large` 7.2.0.
 
 <div align="center"><img src="./documentation/images/rag_system_flow-1.png" width="700" alt="RAG system flow: dataset building (top) feeding a shared vector store, queried by the query-time retrieval flow (bottom, left to right)"></div>
 
@@ -64,8 +64,8 @@ Each line carries the design decision, because the decision is the feature. Dept
 
 - **Gateway-written memory (the preferred path)** — the PCAI LLM gateway's session distiller map-reduces a quiet conversation into a four-section summary (windows of 200k characters, at most 24 map calls, one reduce) and writes it to the caller's ★ dataset with the caller's own RAG key. A capability probe (`memory_status`) gates every run, so a key with no memory binding spends nothing. *Why:* one prompt, one taxonomy and one credential path replace a per-harness plugin. See [MEMORY.md](documentation/MEMORY.md) § 2 for the pipeline and the SSO → create dataset → mint key → `X-API-Key` chain.
 - **Procedural memory (playbooks)** — the distiller's optional fifth section captures a procedure with a task signature, ordered steps and an outcome **inferred from the tool trace, never self-assessed**. `recall_playbooks` ranks by smoothed success rate, labels records with no evidence, and returns conflicting procedures side by side; `record_playbook_outcome` increments the counter, and `consolidate_memories` runs the lifecycle pass. *Why:* the counter lets evidence accumulate across sessions, so a procedure that worked nine times outranks a plausible-looking one nobody tried. See [MEMORY.md](documentation/MEMORY.md) § 3.
-- **Shared playbooks (team-wide procedural memory, on by default)** — an optional second binding names a **playbook dataset** (G2 live: `team-playbooks`, seeded with 130 curated playbooks); `add_memory` routes `kind: "playbook"` to it, `recall_playbooks` merges personal + shared records (annotated `scope`/`dataset`, identical procedures deduped preferring the shared copy, variants kept and reported as a conflict), and any reader of the deployment default may score there — a narrow score/emit allowance so evidence accumulates across the team. Personal memory, bindings and the lifecycle pass stay private; a missing/unreadable team store fails soft to personal-only. *Why:* a playbook's value is evidence, and evidence is sparse per person; sharing the counter is what makes it rank. See [MEMORY.md](documentation/MEMORY.md) § 3.7.
-- **Memory consolidation** — an on-demand, dry-run-by-default decay/importance/contradiction pass. *Why:* archive only what is below the floor **and** never accessed **and** not a protected kind; contradictions are report-only, because a wrong merge is unrecoverable. See [FEATURES.md § Memory lifecycle](documentation/FEATURES.md#long-term-memory-procedural-memory-and-the-memory-lifecycle).
+- **Shared playbooks (team-wide procedural memory, on by default)** — an optional second binding names a **playbook dataset** (G2 live: `team-playbooks`, seeded with 130 curated playbooks); `add_memory` routes `kind: "playbook"` to it, `recall_playbooks` merges personal + shared records (annotated `scope`/`dataset`, identical procedures deduped preferring the shared copy, variants kept and reported as a conflict), and any reader of the deployment default may **score** there (a narrow read-to-score allowance so evidence accumulates across the team), while emitting or superseding a playbook requires write access. Personal memory, bindings and the lifecycle pass stay private; a missing/unreadable team store fails soft to personal-only. *Why:* a playbook's value is evidence, and evidence is sparse per person; sharing the counter is what makes it rank. See [MEMORY.md](documentation/MEMORY.md) § 3.7.
+- **Memory consolidation and synthesis** — two on-demand passes: a dry-run-by-default decay/importance/contradiction lifecycle pass (the archive half is report-only until server-written access counters exist), and an LLM-backed synthesis that rewrites clusters of memories into fewer curated cards, applied only by an admin against a plan-bound job id. *Why:* a growing store is not a duplicate problem — only rewriting many session summaries into one card reduces it — and planning is gated by a per-identity cooldown so model cost is bounded. See [FEATURES.md § Memory lifecycle](documentation/FEATURES.md#long-term-memory-procedural-memory-and-the-memory-lifecycle), [MEMORY.md § 3.5.1](documentation/MEMORY.md#351-memory-synthesis--the-llm-rewrite-pass-rest--ui) and [API.md § 8](documentation/API.md#8-memory-summary-and-consolidation-llm-synthesis).
 - **Client-side writers (optional)** — an opencode session logger, an Open WebUI filter and a DSH host plugin write to the same ★ dataset when an agent's traffic does not pass through the gateway. See [MEMORY.md](documentation/MEMORY.md) § 4.
 - **Short-term memory** — a private, auto-expiring session dataset with a non-guessable name, passwordless so it stays reapable. *Why:* an agent swarm needs a scratchpad that cannot leak into the catalog. See [FEATURES.md § Short-Term Memory](documentation/FEATURES.md#short-term-memory-session-scoped-ephemeral-datasets-opt-in).
 
@@ -96,7 +96,7 @@ The three charts share the same templates and the same values surface for everyt
 |---|---|---|---|
 | API replicas / workers | 1 × uvicorn | 2 × gunicorn (2 workers) | 4 × gunicorn (4 workers) |
 | Qdrant | 1 instance (HTTP) | 2-node cluster (gRPC, sharded) | 3-node cluster (gRPC, sharded) |
-| Unlock cache | in-process dict | Redis, cross-pod | Redis, cross-pod |
+| Unlock cache | in-process dict | Redis, cross-pod (REST only; MCP stays per-process) | Redis, cross-pod (REST only; MCP stays per-process) |
 | Embed-batcher singleton | — | — | yes |
 | Default request footprint | 20 Gi / 8 cpu | 24 Gi / 8 cpu | 45 Gi / 20 cpu |
 
@@ -107,7 +107,7 @@ The three charts share the same templates and the same values surface for everyt
 Deployment is a **values** problem: the chart is packaged and imported into PCAI once, and the operator's only surface afterwards is the chart's values in the PCAI *Helm Values* editor.
 
 1. **Create the platform Secret** you own, carrying both keys the containers refuse to start without (see [Prerequisites](#prerequisites-at-a-glance)).
-2. **Import** the packaged chart for the size you chose (`rag-mcp-server-6.4.0.tar.gz`, `rag-mcp-scale-medium-6.4.0.tar.gz` or `rag-mcp-scale-large-6.4.0.tar.gz`) into PCAI AI Essentials.
+2. **Import** the packaged chart for the size you chose (`rag-mcp-server-7.2.0.tar.gz`, `rag-mcp-scale-medium-7.2.0.tar.gz` or `rag-mcp-scale-large-7.2.0.tar.gz`) into PCAI AI Essentials.
 3. **Paste and edit the values**: pick a profile from `helm/values-examples/`, set `models.embedder.url` and the model API keys, set `ezua.virtualService.endpoint`, point `security.existingSecret` at the Secret from step 1.
 4. **Apply.** PCAI substitutes the domain placeholder, creates the namespace objects, and installs the release.
 5. **Verify**: the release reaches Ready, `/healthz` answers `{"status":"ok"}`, and the VirtualService endpoint serves the UI behind the gateway's auth.
@@ -123,9 +123,11 @@ Everything here is either a Secret you create or a cluster object that must alre
 | Secret | Keys | Required? | If missing |
 |---|---|---|---|
 | `security.existingSecret` (e.g. `rag-platform-keys`) | `RAG_API_KEY`, `MEDIA_TOKEN_SECRET` | recommended; otherwise the chart auto-generates into `<deployment.name>-model-keys` | no media secret → **both containers refuse to start** |
-| `modelSecrets.existingSecret` (optional) | `MODEL_<ROLE>_API_KEY`, `MODEL_<ROLE>_URL`, `S3_*`, `REDIS_PASSWORD` | optional (values seeds are the alternative) | missing Secret = `CreateContainerConfigError` |
+| `modelSecrets.existingSecret` (optional) | `MODEL_<ROLE>_API_KEY`, `MODEL_<ROLE>_URL`, `S3_*`, `REDIS_PASSWORD`, `QDRANT_API_KEY`, `EMBED_BATCHER_TOKEN` | optional (values seeds are the alternative); **in user-secret mode the chart never generates the internal service-auth keys** — see the full-scope template | missing Secret = `CreateContainerConfigError`; an omitted `QDRANT_API_KEY` / `EMBED_BATCHER_TOKEN` leaves Qdrant / the embed-batcher open |
 | `mcp.apiKey.existingSecret` | `api-keys` (comma-separated) | optional — without it MCP runs open | no MCP auth (REST-side fail-closed still applies) |
 | `backups.protectedPasswords.existingSecret` | dataset name → password | only if backing up password-protected datasets | those datasets are skipped with a `SKIP-PROTECTED` log line |
+
+**Full-scope placeholder manifest:** `secrets.template.yaml` in each chart's `values-examples/` (identical in all three; G2 companion `secrets.g2.yaml` in `helm-scale-large/values-examples/`) lists every Secret key the chart consumes — including the internal service-auth keys `QDRANT_API_KEY` and `EMBED_BATCHER_TOKEN` — with `<FILL:...>` placeholders and the apply/rotation/rollout notes. Copy it outside git, fill it, `kubectl apply -n <ns> -f secrets.<site>.yaml`; `helm/ROTATION.md` and `documentation/DEPLOYMENT.md` §2.1/§3.10 cover the per-key precedence.
 
 **Cluster objects and platform dependencies**
 

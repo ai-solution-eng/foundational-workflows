@@ -4,7 +4,7 @@ Runs `promote.py` on the target cluster on a schedule, so the loop's candidate�
 
 ## Files
 
-- `Dockerfile` — minimal image for `promote.py` (python:3.12-slim + httpx only).
+- `Dockerfile` — minimal image for `promote.py` (digest-pinned python:3.14.10-slim-trixie, non-root USER 10001, repo `httpx2` client only).
 - `cronjob.yaml` — the `CronJob` that runs `--auto` promotion against your RAG server and dataset names.
 
 ## Build & push the image (once)
@@ -21,6 +21,7 @@ docker push <registry>/sql-lessons-promote:0.1.0
    - `image:` → your pushed image
    - `namespace:` → the target namespace (e.g. the one hosting `rag-mcp-server`)
    - `schedule:` → your cadence (default `0 3 * * 1` = Mondays 03:00 UTC)
+   - `RAG_API_KEY` secretKeyRef (`name:`/`key:`) → the Secret holding the deployment's REST API key (required when the server sets RAG_API_KEY; every call 401s without it)
 2. Apply:
 
 ```bash
@@ -42,6 +43,7 @@ kubectl apply -f openwebui_extension/sql_lessons/deploy/cronjob.yaml -n <namespa
 | `--curated-dataset` | `sql-lessons` | matches your dataset name |
 | `--candidates-dataset` | `sql-lessons-candidates` | matches your staging name |
 | `--auto` | on | evidence + near-dup gate; no review LLM needed |
+| `RAG_API_KEY` | none (required when the server sets one) | REST API key, sent as `X-RAG-Api-Key` — mount from a Secret via `secretKeyRef`, never inline |
 | `RAG_LESSONS_PASSWORD` | none | only if the datasets are password-protected — mount from a Secret, never inline |
 
 ## Modes

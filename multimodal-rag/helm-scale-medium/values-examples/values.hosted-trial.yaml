@@ -44,7 +44,7 @@ replicaCount: 2
 image:
   # Packaged with the chart — leave as-is unless you built your own image.
   repository: ghcr.io/ai-solution-eng/multimodal-rag-mcp
-  tag: v7.2.0
+  tag: v7.3.1
   pullPolicy: IfNotPresent
 
 qdrant:
@@ -261,8 +261,11 @@ security:
   # Deployment-wide default shared playbook dataset (e.g. team-playbooks);
   # empty = no shared default. Callers without a personal binding use it.
   playbookDefault: ''
-  # Gate /metrics behind an API key (false = public in-cluster exposition).
-  metricsAuth: false
+  # 2026-12-21 audit: /metrics is app-key-EXEMPT server-side and this profile
+  # renders a VirtualService — gate it with an API key. The ServiceMonitor
+  # auto-presents the deployment's RAG_API_KEY when enabled (no bearer wiring
+  # needed); the gateway answers /metrics with 404 while metricsAuth is false.
+  metricsAuth: true
 
 metrics:
   serviceMonitor: false

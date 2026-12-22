@@ -120,6 +120,15 @@ spec:
             - "0.0.0.0:8000"
             - --timeout
             - "300"
+            # 2026-12-21 audit (fix-api): Gunicorn's default access format uses
+            # %(r)s (the request line, INCLUDING ?query strings — dataset
+            # passwords can ride there). Pin a path-only format (%(U)s) so any
+            # gunicorn access logging, e.g. enabled via
+            # GUNICORN_CMD_ARGS=--access-logfile -, never logs query strings.
+            # (Gunicorn access log is off unless enabled; the app-level uvicorn
+            # redacting filter does not cover gunicorn's own access logger.)
+            - --access-logformat
+            - '%(h)s %(l)s %(u)s %(t)s "%(m)s %(U)s" %(s)s %(b)s "%(f)s" "%(a)s" %(L)ss'
             - multimodal_rag.api_server:app
           envFrom:
             - configMapRef:
@@ -270,11 +279,14 @@ spec:
             {{- end }}
             {{- if .Values.security.oidc.platformCa.configMapName }}
             # Platform private-CA bundle (e.g. the ezaf-root-ca ConfigMap) —
-            # wired as REMOTE_CA_BUNDLE: TLS verification for the OIDC/SSO
-            # fetches (D21/D22) AND for every REMOTE model endpoint (P2-30,
-            # 2026-11-20 audit — remote model clients default to verify=False
-            # without it, which also leaves bearer API keys open to MITM).
-            # Read at IMPORT time: setting it needs a pod restart.
+            # wired as REMOTE_CA_BUNDLE: trusted for the OIDC/SSO fetches
+            # (D21/D22) AND pinned as the CA bundle for every REMOTE model
+            # endpoint. Remote model TLS verification is ON by default (system
+            # trust store); a configured bundle path that is missing fails
+            # closed (RuntimeError), and a self-signed endpoint without a
+            # trusted CA fails verification, unless rag.remoteInsecureTls: true
+            # (env REMOTE_TLS_INSECURE) explicitly disables verification. Read
+            # at IMPORT time: setting it needs a pod restart.
             - name: REMOTE_CA_BUNDLE
               value: /etc/platform-ca/ca-certificates.crt
             {{- end }}
@@ -513,11 +525,14 @@ spec:
             {{- end }}
             {{- if .Values.security.oidc.platformCa.configMapName }}
             # Platform private-CA bundle (e.g. the ezaf-root-ca ConfigMap) —
-            # wired as REMOTE_CA_BUNDLE: TLS verification for the OIDC/SSO
-            # fetches (D21/D22) AND for every REMOTE model endpoint (P2-30,
-            # 2026-11-20 audit — remote model clients default to verify=False
-            # without it, which also leaves bearer API keys open to MITM).
-            # Read at IMPORT time: setting it needs a pod restart.
+            # wired as REMOTE_CA_BUNDLE: trusted for the OIDC/SSO fetches
+            # (D21/D22) AND pinned as the CA bundle for every REMOTE model
+            # endpoint. Remote model TLS verification is ON by default (system
+            # trust store); a configured bundle path that is missing fails
+            # closed (RuntimeError), and a self-signed endpoint without a
+            # trusted CA fails verification, unless rag.remoteInsecureTls: true
+            # (env REMOTE_TLS_INSECURE) explicitly disables verification. Read
+            # at IMPORT time: setting it needs a pod restart.
             - name: REMOTE_CA_BUNDLE
               value: /etc/platform-ca/ca-certificates.crt
             {{- end }}

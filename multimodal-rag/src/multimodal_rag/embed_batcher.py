@@ -19,6 +19,7 @@ batching split this service exists to remove.
 import argparse
 import asyncio
 import hashlib
+import hmac
 import os
 import threading
 from array import array
@@ -28,7 +29,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import uvicorn
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel
 
 from multimodal_rag.model_config import build_all
@@ -210,7 +211,16 @@ def _reload() -> None:
 
 
 @app.post("/embed")
-async def embed(req: EmbedRequest) -> dict:
+async def embed(req: EmbedRequest, request: Request) -> dict:
+    # Optional shared bearer token (EMBED_BATCHER_TOKEN).  Unset/blank keeps
+    # the historical open behaviour; when set, every caller (the app pods) must
+    # present the matching X-Embed-Batcher-Token header.  Compared in constant
+    # time; a wrong or missing header is 401 before any model work.
+    expected_token = (os.environ.get("EMBED_BATCHER_TOKEN") or "").strip()
+    if expected_token:
+        presented = (request.headers.get("x-embed-batcher-token") or "").strip()
+        if not presented or not hmac.compare_digest(presented.encode("utf-8"), expected_token.encode("utf-8")):
+            raise HTTPException(401, "Invalid or missing X-Embed-Batcher-Token")
     with _state_lock:
         batcher = _state.batcher
         error = _state.error

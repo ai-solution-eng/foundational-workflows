@@ -12,6 +12,7 @@ import contextlib
 import contextvars
 import copy
 import hashlib
+import inspect
 import json
 import math
 import mimetypes
@@ -482,6 +483,93 @@ def _ingest_retry_call(
                 time.sleep(delay)
     assert last_exc is not None
     raise last_exc
+
+
+def _batch_embed_files(
+    rag: Any,
+    dataset_name: str,
+    docs: list[Any],
+    batch_files_list: list[tuple[str, int, str, str, str]],
+    dataset_lifetime: Any,
+    record_file: Callable[[str, str, str, str, list[str], str | None], None],
+) -> None:
+    """Embed + store one consumer batch, mapping stored ids back per file.
+
+    Perf H1 (audit 2026-12-21): the consumer used to call
+    ``rag.add_to_vector_store`` once per file, so N small files meant N embed
+    calls.  Here the batch's documents are concatenated into ONE call carrying
+    the per-file (offset, count) ranges, and ``return_report=True`` maps each
+    stored point id back to the input document it came from (so dropped or
+    dedup-skipped docs map to an empty list, exactly like the per-file path).
+
+    On any batch failure — or when the RAG exposes no per-document report —
+    fall back to per-file calls for THIS batch only, so one bad file cannot
+    fail (or mis-report) the others.  ``record_file(fname, file_type,
+    content_hash, stored_path, ids, error)`` is called once per file, in
+    batch order; it owns counters, ingest markers and cleanup.
+    """
+    try:
+        _batch_params = inspect.signature(rag.add_to_vector_store).parameters
+        supports_report = "return_report" in _batch_params or any(
+            param.kind is inspect.Parameter.VAR_KEYWORD for param in _batch_params.values()
+        )
+    except (TypeError, ValueError):
+        supports_report = False
+
+    batch_stored: list[list[str]] | None = None
+    if supports_report:
+        try:
+            # _ingest_retry_call, not the shared retry_call: Feature D's
+            # fail-closed LateInteractionUnavailable must propagate on the
+            # FIRST attempt — a retry would hit dedup and return 0 ids,
+            # reporting the file "complete, 0 chunks" with no token matrices.
+            batch_report = _ingest_retry_call(
+                lambda: rag.add_to_vector_store(
+                    docs,
+                    dataset_lifetime=dataset_lifetime,
+                    return_report=True,
+                ),
+                max_attempts=3,
+                base_delay=2.0,
+                connection_delay=10.0,
+            )
+            per_doc = (
+                batch_report.get("per_document")
+                if isinstance(batch_report, dict) and isinstance(batch_report.get("per_document"), list)
+                else None
+            )
+            if per_doc is not None and len(per_doc) == len(docs):
+                batch_stored = [[str(pid) for pid in (entry or [])] for entry in per_doc]
+        except Exception:
+            # Fall through to per-file retries for this batch only.
+            batch_stored = None
+
+    offset = 0
+    for fname, count, file_type_, content_hash_, stored_path in batch_files_list:
+        file_docs = docs[offset : offset + count]
+        start = offset
+        offset += count
+        if batch_stored is not None:
+            ids = [pid for i in range(start, offset) for pid in batch_stored[i]]
+            record_file(fname, file_type_, content_hash_, stored_path, ids, None)
+            continue
+        try:
+            ids = _ingest_retry_call(
+                lambda fd=file_docs: rag.add_to_vector_store(fd, dataset_lifetime=dataset_lifetime),
+                max_attempts=3,
+                base_delay=2.0,
+                connection_delay=10.0,
+            )
+            record_file(
+                fname,
+                file_type_,
+                content_hash_,
+                stored_path,
+                [str(pid) for pid in (ids or [])],
+                None,
+            )
+        except Exception as exc:
+            record_file(fname, file_type_, content_hash_, stored_path, [], str(exc))
 
 
 def _notify_ingest_hook(dataset_name: str, doc_count: int, status: str = "ok") -> None:
@@ -3112,7 +3200,29 @@ class DatasetManager:
         restore; flipping it invalidates the cached RAG exactly like the
         caption flags (a feature flag is baked into the MultimodalRAG
         instance).  An empty object or null removes the block.
+
+        Unknown keys are rejected with ValueError (listing them) instead of
+        being silently ignored; the REST PATCH handler maps ValueError to
+        HTTP 400.
         """
+        _supported_keys = {
+            "description",
+            "caption_with_asr",
+            "caption_with_vlm",
+            "keep_originals",
+            "ocr",
+            "contextual",
+            "public",
+            "rrf",
+            "chunk",
+            "features",
+        }
+        unknown_keys = sorted(str(key) for key in updates if key not in _supported_keys)
+        if unknown_keys:
+            raise ValueError(
+                f"Unknown dataset field(s): {', '.join(unknown_keys)}. "
+                f"Supported fields: {', '.join(sorted(_supported_keys))}."
+            )
         with self._get_meta_lock(name):
             meta = self._read_meta(name)
             if not meta:
@@ -3244,11 +3354,39 @@ class DatasetManager:
     # Adding content
     # ------------------------------------------------------------------
 
-    def add_documents(self, dataset_name: str, documents: Sequence[str | dict[str, Any]]) -> list[str]:
+    def _contextual_coverage_relevant(self, documents: Sequence[str | dict[str, Any]]) -> bool:
+        """True when at least one document can actually change contextual coverage.
+
+        Contextual retrieval skips pure-media, twin and memory_kind documents
+        (see contextualizer._is_skipped), so an ingest made only of those
+        leaves the corpus counts untouched.  Skipping the two before + two
+        after exact Qdrant count scans for such ingests (notably
+        memory-synthesis cards, which are all memory_kind) removes the
+        dominant per-call overhead of a batched apply.
+        """
+        try:
+            from multimodal_rag.utils.contextualizer import _is_skipped
+        except Exception:
+            return True
+        return any(not _is_skipped(doc) for doc in documents)
+
+    def add_documents(
+        self,
+        dataset_name: str,
+        documents: Sequence[str | dict[str, Any]],
+        *,
+        return_report: bool = False,
+    ) -> Any:
         """Add raw documents (strings or multimodal dicts) to a dataset.
 
         Documents are embedded and stored in the dataset's Qdrant collection.
         Returns the list of stored point IDs.
+
+        With ``return_report=True`` returns ``{"ids": [...], "per_document":
+        [[...], ...]}`` instead, where ``per_document[i]`` lists the stored
+        point ids that originated from input document i (empty when the doc was
+        dropped or deduplicated).  The default keeps the historical list
+        return unchanged.
 
         Short-term memory (stmem/PLAN section 4.2): this is the ONE ingest
         entry point that holds BOTH the target dataset and the documents, so
@@ -3265,16 +3403,39 @@ class DatasetManager:
         write) and this call already does NFS work for the embed + upsert.
         """
         rag = self._get_rag(dataset_name)
+        docs = list(documents)
         # Contextual-coverage baseline (audit 2026-11-20 P2-15) — only paid when
-        # this dataset actually runs contextual retrieval.
-        coverage_before = self._contextual_counts(rag) if _contextual_enabled_for(rag) else None
-        ids = rag.add_to_vector_store(documents, dataset_lifetime=self._dataset_lifetime(dataset_name))
+        # this dataset actually runs contextual retrieval AND at least one doc
+        # can be contextualized (pure memory/media/twin batches cannot move the
+        # coverage counters).
+        coverage_before = (
+            self._contextual_counts(rag)
+            if _contextual_enabled_for(rag) and self._contextual_coverage_relevant(docs)
+            else None
+        )
+        per_document: list[list[str]] = []
+        if return_report:
+            raw_report = rag.add_to_vector_store(
+                docs,
+                dataset_lifetime=self._dataset_lifetime(dataset_name),
+                return_report=True,
+            )
+            if isinstance(raw_report, dict) and "ids" in raw_report:
+                ids = [str(point_id) for point_id in (raw_report.get("ids") or [])]
+                per_document = [[str(pid) for pid in (entry or [])] for entry in (raw_report.get("per_document") or [])]
+            else:  # a test double or an older RAG that returns a bare id list
+                ids = [str(point_id) for point_id in (raw_report or [])]
+                per_document = [ids] if ids else []
+        else:
+            ids = [str(point_id) for point_id in rag.add_to_vector_store(docs, dataset_lifetime=self._dataset_lifetime(dataset_name))]
         self._increment_count(dataset_name, len(ids))
         if coverage_before is not None:
             self._record_contextual_coverage(dataset_name, coverage_before, self._contextual_counts(rag))
         # Opt-in ingest webhook (RAG_WEBHOOK_URL) — logged-not-fatal, no-op
         # when unset.
         _notify_ingest_hook(dataset_name, len(ids))
+        if return_report:
+            return {"ids": ids, "per_document": per_document}
         return ids
 
     def add_file(self, dataset_name: str, file_path: str, original_name: str | None = None) -> dict[str, Any]:
@@ -3506,46 +3667,53 @@ class DatasetManager:
                             if progress_callback:
                                 progress_callback({"file": fname, "status": "embedding", "chunks": count})
 
-                        # Embed + store each file independently so one bad file
-                        # cannot fail (and then mis-report) every other file in
-                        # the batch.  Per-file retries, per-file outcomes.
+                        # Embed + store the whole batch in ONE
+                        # add_to_vector_store call (audit 2026-12-21 perf H1):
+                        # the per-document report maps stored ids back to each
+                        # file's (offset, count) range.  If the batched call
+                        # fails (or the RAG has no per-document report), fall
+                        # back to per-file calls for THIS batch only, so one
+                        # bad file cannot fail (and then mis-report) every
+                        # other file in the batch.
                         per_file: list[tuple[str, int, str | None]] = []
-                        offset = 0
-                        for fname, count, file_type_, content_hash_, stored_path in batch_files_list:
-                            file_docs = docs[offset : offset + count]
-                            offset += count
-                            try:
-                                # _ingest_retry_call, not the shared
-                                # retry_call: Feature D's fail-closed
-                                # LateInteractionUnavailable must propagate on
-                                # the FIRST attempt — a retry would hit dedup
-                                # and return 0 ids, reporting the file
-                                # "complete, 0 chunks" with no token matrices.
-                                ids = _ingest_retry_call(
-                                    lambda fd=file_docs: rag.add_to_vector_store(fd, dataset_lifetime=dataset_lifetime),
-                                    max_attempts=3,
-                                    base_delay=2.0,
-                                    connection_delay=10.0,
-                                )
-                                self._strip_media_payloads(rag, ids)
-                                # Counts are DEFERRED (audit 2026-11-20 P2-19):
-                                # accumulate per file_type and flush ONCE in the
-                                # batch's finally below, instead of one locked
-                                # meta.json read-modify-write per file (and per
-                                # 64-chunk PDF segment).
-                                with _pending_count_lock:
-                                    _pending_counts[file_type_] = _pending_counts.get(file_type_, 0) + len(ids)
-                                per_file.append((fname, len(ids), None))
-                                if content_hash_ and ids:
-                                    self._mark_ingested(dataset_name, content_hash_)
-                                elif not ids and stored_path:
-                                    # Every doc for this file was dropped (unconvertible
-                                    # media, or vector-dedup with no existing ref) — the
-                                    # stored copy would sit on the PVC forever unused.
-                                    self._delete_unreferenced_file(dataset_name, stored_path, content_hash_, rag)
-                            except Exception as exc:
-                                logger.warning("Embedding failed for '%s' after 3 attempts: %s", fname, exc)
-                                per_file.append((fname, 0, str(exc)))
+
+                        def _record_file_ingest(
+                            fname: str,
+                            file_type_: str,
+                            content_hash_: str,
+                            stored_path: str,
+                            ids: list[str],
+                            err: str | None = None,
+                        ) -> None:
+                            if err is not None:
+                                logger.warning("Embedding failed for '%s' after 3 attempts: %s", fname, err)
+                                per_file.append((fname, 0, err))
+                                return
+                            self._strip_media_payloads(rag, ids)
+                            # Counts are DEFERRED (audit 2026-11-20 P2-19):
+                            # accumulate per file_type and flush ONCE in the
+                            # batch's finally below, instead of one locked
+                            # meta.json read-modify-write per file (and per
+                            # 64-chunk PDF segment).
+                            with _pending_count_lock:
+                                _pending_counts[file_type_] = _pending_counts.get(file_type_, 0) + len(ids)
+                            per_file.append((fname, len(ids), None))
+                            if content_hash_ and ids:
+                                self._mark_ingested(dataset_name, content_hash_)
+                            elif not ids and stored_path:
+                                # Every doc for this file was dropped (unconvertible
+                                # media, or vector-dedup with no existing ref) — the
+                                # stored copy would sit on the PVC forever unused.
+                                self._delete_unreferenced_file(dataset_name, stored_path, content_hash_, rag)
+
+                        _batch_embed_files(
+                            rag,
+                            dataset_name,
+                            docs,
+                            batch_files_list,
+                            dataset_lifetime,
+                            _record_file_ingest,
+                        )
 
                         for fname, chunk_count, err in per_file:
                             result_queue.put((fname, chunk_count, err))
@@ -5008,6 +5176,12 @@ class DatasetManager:
                     new_urls.append(f"data:{mime};base64,{b64}")
 
                 doc["image"] = new_urls if isinstance(val, list) else new_urls[0]
+                if new_urls:
+                    # Producer marker (perf M3): the tier-3 image data URLs above
+                    # were just sized to model_max_pixels, so the embed pipeline's
+                    # _resize_media_in_docs can skip the second decode/PIL re-encode
+                    # and strip this key before the payload is built.
+                    doc["_tier3_ready"] = True
                 if preproc_urls:
                     doc["preprocessed_image"] = preproc_urls if isinstance(val, list) else preproc_urls[0]
 

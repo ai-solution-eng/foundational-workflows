@@ -3,6 +3,44 @@
 All notable changes to this project are tracked here. Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 
+
+## [Unreleased] — 2026-12-22 — 7.3.1 hotfix: Qdrant API key no longer implies TLS; full-scope placeholder secret template
+
+### Fixed
+
+- **Qdrant API key + plaintext transport (live 7.3.0 incident).** `qdrant-client >=1.19` defaults `https=True` whenever an
+  `api_key` is passed and `https` is omitted (`self._https = https if https is not None else api_key is not None` in
+  `qdrant_client/qdrant_remote.py`). The chart-deployed Qdrant serves plaintext HTTP/gRPC, so enabling `QDRANT_API_KEY`
+  made every search / `add_memory` / ingest call fail with `Tls handshake failed … WRONG_VERSION_NUMBER` while
+  `/healthz` and `/readyz` stayed green. `rag_system._qdrant_https()` now pins `https=False` explicitly; a TLS-fronted
+  Qdrant opts in with the new `QDRANT_HTTPS=true` env. (`src/multimodal_rag/rag_system.py`, `tests/test_qdrant_client_tls.py`.)
+
+### Added
+
+- **Full-scope placeholder secret template** — `secrets.template.yaml` in all three chart `values-examples/` folders
+  (identical, placeholder-only): the four operator-owned Secrets (`rag-model-keys`, `rag-platform-keys`,
+  `mcp-fleet-apikeys`, `rag-dataset-passwords`) with every key — model API keys + optional `MODEL_*_URL` overrides,
+  S3, `REDIS_PASSWORD`, the internal service-auth keys `QDRANT_API_KEY` + `EMBED_BATCHER_TOKEN` — plus commented
+  optional OIDC-client-secret and STM-name-salt Secrets. The G2 companion `helm-scale-large/values-examples/secrets.g2.yaml`
+  updated to the same full scope. Every key carries an inline **fill hint** (`openssl rand -hex 16` for
+  `RAG_API_KEY` / MCP `api-keys`; `-hex 32` for `MEDIA_TOKEN_SECRET`, `QDRANT_API_KEY`, `EMBED_BATCHER_TOKEN`,
+  `REDIS_PASSWORD`, `RAG_STM_NAME_SALT`; copy-from the serving deployment / object store / OIDC client / dataset
+  for the rest) plus a HOW-TO-FILL summary in the header. Documented in the values-examples READMEs, `README.md`, `DEPLOYMENT.md` §2.1/§3.10,
+  `CONFIGURATION.md`, `helm/local/README.md` and `helm/ROTATION.md`; guarded by `tests/test_secret_template.py`.
+- **`QDRANT_HTTPS`** env (default `false`): opt a TLS-fronted Qdrant into HTTPS REST / TLS gRPC.
+
+### Changed
+
+- **User-secret mode + internal auth keys** documented: with `modelSecrets.existingSecret` set the chart never generates
+  `QDRANT_API_KEY` / `EMBED_BATCHER_TOKEN` (nor `REDIS_PASSWORD`); fill them in the user Secret (from the template) or
+  pin the values seeds, or Qdrant / the embed-batcher run open. Qdrant and Redis read their env at process start, so roll
+  `statefulset/<release>-qdrant` (+ redeploy the batcher) after changing those keys — the app's `CONFIG_DIR` watcher
+  alone is not enough for them.
+- **Troubleshooting**: added rows for the Qdrant TLS-handshake failure and for "Qdrant/embed-batcher open after switching to
+  user-secret mode"; the canonical template pointer moved from the gitignored `helm/local/secrets.template.yaml` to
+  `helm*/values-examples/secrets.template.yaml`.
+
+
 ## [Unreleased] — 2026-12-18 — Playbook ranking, same-session supersession, near-duplicate recall collapse (7.2.0 follow-up)
 
 ### Changed

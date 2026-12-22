@@ -1,4 +1,6 @@
-{{- if .Values.ezua.authorizationPolicy.enabled }}
+{{- /* 2026-12-21 audit: honor ezua.enabled — a non-EzUA install must not get an
+       istio-system AuthorizationPolicy (DEPLOYMENT.md: EzUA-only). */ -}}
+{{- if and .Values.ezua.enabled .Values.ezua.authorizationPolicy.enabled }}
 apiVersion: security.istio.io/v1beta1
 kind: AuthorizationPolicy
 metadata:

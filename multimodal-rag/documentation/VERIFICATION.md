@@ -28,7 +28,7 @@ curl http://localhost:8000/api/datasets     # → {"datasets": [...]} (empty ini
 | Surface | What it tells you |
 |---|---|
 | `GET /healthz` | Liveness of API and MCP sidecar. Deliberately does **not** probe model endpoints — a remote embedder outage is not fixed by restarting this pod. |
-| `GET /readyz` | Readiness. Gates on the background embedder probe after `MODEL_HEALTH_FAIL_THRESHOLD` (default 3) consecutive failures — an embedder outage drops the pod out of Service rotation without a restart loop. |
+| `GET /readyz` | Readiness. On the REST surface it checks that the DatasetManager is initialised and that Qdrant answers its own `/readyz` (503 otherwise); it deliberately does **not** gate on the embedder (a remote-model outage is not fixed by restarting the pod). The MCP sidecar's `/readyz` is a constant `{"status":"ready"}` (pure readiness — no model or Qdrant check). See [FEATURES.md](FEATURES.md) § Security / model connectivity monitoring. |
 | `GET /api/admin/health` | Full picture: model endpoints, Qdrant status + per-replica shard placement (scale charts), PVC usage. Includes the live `models.embedder` probe result (checked every `MODEL_HEALTH_INTERVAL`, default 60s); the Qdrant points/shard fan-out is TTL-cached for 30s (failed fan-outs are never cached, so an outage still surfaces on the next poll). |
 | `GET /api/admin/connections` | Live-checks **every** configured model endpoint (`/v1/models`) → per-role `healthy` / `not_provided` / `unhealthy`. The management page's "Test connections" button runs the same check. |
 | `GET /metrics` | Prometheus counters/histograms (HTTP, ingest, Qdrant ops, caches, hybrid-vs-dense). Unauthenticated like `/healthz` unless `security.metricsAuth` is enabled. |
@@ -54,6 +54,8 @@ curl -H 'X-Dataset-Password: secret' \
    is per-process by design).
 
 ## 4. Model-endpoint validation & debugging
+
+**TLS (remote endpoints):** remote model clients **verify certificates by default** against the system trust store. Pin PCAI's private CA with `security.oidc.platformCa.*` (which sets `REMOTE_CA_BUNDLE` to the mounted bundle) — for remote model clients a configured bundle path that does not exist **fails closed** (raises `RuntimeError`, no silent fallback to unverified) unless `REMOTE_TLS_INSECURE` is explicitly set. For self-signed endpoints with no pinnable CA, opt out explicitly with `rag.remoteInsecureTls: true` (`REMOTE_TLS_INSECURE=true`; default off); prefer pinning the CA.
 
 The model endpoints are the usual source of trouble. Validation playbook:
 
@@ -88,6 +90,7 @@ not the magnitude — and don't debug the embedder because a memory recall "scor
 | Pods stuck in `Pending` | PVC not binding | PVC status in PCAI (storage class, RWX support) |
 | Containers exit at startup: media-token secret missing | `security.mediaTokenSecret` removed/empty — both servers refuse to start without it | Set the value in the *Helm Values* editor and re-apply |
 | API server crash-looping at boot | Embedder unreachable (`models.embedder.url` wrong / token missing) | Container logs; `GET /v1/models` on the embedder |
+| Remote model calls fail with a TLS/certificate error (`CERTIFICATE_VERIFY_FAILED`, `SSLCertVerificationError`) | remote TLS verifies by default against the system trust store; the endpoint uses a private/self-signed CA not in it, or a pinned bundle path does not exist (fails closed) | set `security.oidc.platformCa.*` / `REMOTE_CA_BUNDLE` to the platform CA bundle; only for self-signed endpoints with no pinnable CA, set `rag.remoteInsecureTls: true`; read the failing workload's logs |
 | MCP tools return "dataset not found" | Dataset created against a different Qdrant/namespace | Compare the MCP and REST dataset lists; check the Qdrant service the pod targets |
 | Search returns 0 results | Empty dataset, or filters exclude everything | Document list in the web UI; drop `file_types`/`date_*` filters |
 | Every score looks like 0.5 / 0.3333 / 1.0 | Hybrid RRF fusion scores (rank arithmetic), not broken embeddings | `score_kind: rrf` in the result; see § Score sanity above |

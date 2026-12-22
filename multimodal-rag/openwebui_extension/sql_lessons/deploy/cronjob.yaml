@@ -9,8 +9,9 @@
 #   2. Set image + RAG_API_URL + schedule below.
 #   3. Start with --dry-run for a few runs, then drop it.
 #
-# If the lesson datasets are password-protected, mount RAG_LESSONS_PASSWORD
-# from a Secret instead of hardcoding it.
+# Auth: RAG_API_KEY is required whenever the deployment sets one (401 without
+# it) — wire it from a Secret via secretKeyRef below.  If the lesson datasets
+# are password-protected, mount RAG_LESSONS_PASSWORD from a Secret too.
 
 apiVersion: batch/v1
 kind: CronJob
@@ -31,6 +32,13 @@ spec:
       template:
         spec:
           restartPolicy: OnFailure
+          automountServiceAccountToken: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            seccompProfile:
+              type: RuntimeDefault
           containers:
             - name: promote
               image: <registry>/sql-lessons-promote:0.1.0   # <-- set
@@ -49,12 +57,28 @@ spec:
               env:
                 - name: RAG_API_URL
                   value: "https://rag.example.com"   # <-- set to your RAG API URL
+                # REST API key — the Secret/key holding the deployment's
+                # RAG_API_KEY (chart-managed: <deployment>-model-keys, key
+                # RAG_API_KEY; or your security.existingSecret).
+                - name: RAG_API_KEY
+                  valueFrom:
+                    secretKeyRef:
+                      name: rag-platform-keys     # <-- set to the Secret holding RAG_API_KEY
+                      key: RAG_API_KEY
                 # Only set if the datasets are password-protected; mount from a Secret.
                 # - name: RAG_LESSONS_PASSWORD
                 #   valueFrom:
                 #     secretKeyRef:
                 #       name: sql-lessons-secrets
                 #       key: rag-lessons-password
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              volumeMounts:
+                - name: tmp
+                  mountPath: /tmp
               resources:
                 requests:
                   cpu: 100m
@@ -62,3 +86,6 @@ spec:
                 limits:
                   cpu: 500m
                   memory: 256Mi
+          volumes:
+            - name: tmp
+              emptyDir: {}

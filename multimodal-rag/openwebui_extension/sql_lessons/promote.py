@@ -15,7 +15,7 @@ Flow:
 5. Optionally demote stale curated lessons (hits/successes counters).
 
 Usage:
-    RAG_API_URL=... [RAG_LESSONS_PASSWORD=...] python promote.py \
+    RAG_API_URL=... [RAG_API_KEY=...] [RAG_LESSONS_PASSWORD=...] python promote.py \
         [--candidates-dataset sql-lessons-candidates] \
         [--curated-dataset sql-lessons] \
         [--llm-url https://vllm/v1 --llm-model model]   # auto-review
@@ -67,6 +67,11 @@ def api_base() -> str:
 
 def headers() -> dict[str, str]:
     h = {"Content-Type": "application/json"}
+    # REST API auth: when the deployment has RAG_API_KEY set, every call must
+    # present it (X-RAG-Api-Key) or it is rejected with 401.
+    api_key = os.environ.get("RAG_API_KEY", "").strip()
+    if api_key:
+        h["X-RAG-Api-Key"] = api_key
     pw = os.environ.get("RAG_LESSONS_PASSWORD", "").strip()
     if pw:
         h["X-Dataset-Password"] = pw

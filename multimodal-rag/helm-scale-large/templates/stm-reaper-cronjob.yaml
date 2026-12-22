@@ -1,5 +1,5 @@
 {{- if .Values.shortTermMemory.enabled }}
-# Opt-in short-term-memory reaper — PHASE 1: expired POINTS only.
+# Opt-in short-term-memory reaper — expired POINTS by default (Phase 1).
 #
 # It runs the app image's own reaper module IN-PROCESS against
 # DatasetManager (never through the REST surface), so it needs NO dataset
@@ -11,8 +11,12 @@
 # Safety posture: the sweep only ever looks at datasets that carry a
 # lifetime (every pre-STM dataset is therefore unreachable), it re-checks
 # every candidate against the frozen lifetime algebra before deleting, and
-# it never deletes a dataset.  Run it once with --dry-run before trusting a
-# new deployment (see stmem/PLAN-short-term-memory.md section 4.5).
+# by default it NEVER deletes a dataset: dataset deletion is Phase 2, opt-in
+# via shortTermMemory.deleteDatasetsOnExpiry (this template renders
+# --delete-expired-datasets ONLY when that value is true), and Phase 2 only
+# ever touches expired, EMPTY short_term datasets.  Run it once with
+# --dry-run before trusting a new deployment (see
+# stmem/PLAN-short-term-memory.md section 4.5).
 apiVersion: batch/v1
 kind: CronJob
 metadata:
@@ -41,6 +45,10 @@ spec:
           # pod-template comment in templates/deployment.yaml.
           labels:
             app: {{ .Values.deployment.appName }}
+            # 2026-12-21 audit: component label lets the embed-batcher
+            # NetworkPolicy admit this cron pod specifically (the backup and
+            # watched-sources cron pods carry only the bare app label).
+            app.kubernetes.io/component: stm-reaper
         spec:
           # P2-26 (2026-11-20 audit): pod-level PSA baseline — the app image
           # ships USER 1000 (non-root); formalize it and add seccomp for
@@ -135,6 +143,13 @@ spec:
                 - {{ .Values.deployment.name }}-qdrant
                 - --qdrant-port
                 - {{ .Values.qdrant.httpPort | quote }}
+                {{- if .Values.shortTermMemory.deleteDatasetsOnExpiry }}
+                # Opt-in Phase 2 (shortTermMemory.deleteDatasetsOnExpiry: true):
+                # the reaper also deletes expired, EMPTY short_term datasets.
+                # Default false = Phase 1 only — this flag is NOT passed, so
+                # datasets are never deleted.
+                - --delete-expired-datasets
+                {{- end }}
               envFrom:
                 - configMapRef:
                     name: {{ .Values.deployment.name }}-config
@@ -156,6 +171,15 @@ spec:
                   value: {{ .Values.qdrant.httpPort | quote }}
                 - name: RAG_REMOTE
                   value: {{ .Values.rag.remote | quote }}
+                {{- if .Values.security.oidc.platformCa.configMapName }}
+                # Platform private-CA bundle (2026-12-21 audit): the reaper
+                # builds the same model pack as the API server, so it needs the
+                # same REMOTE_CA_BUNDLE wiring to pin the CA bundle for remote
+                # model TLS (verification is ON by default; a missing bundle
+                # fails closed unless rag.remoteInsecureTls opts out).
+                - name: REMOTE_CA_BUNDLE
+                  value: /etc/platform-ca/ca-certificates.crt
+                {{- end }}
                 {{- range $key, $val := .Values.extraEnv }}
                 - name: {{ $key }}
                   value: {{ $val | quote }}
@@ -173,6 +197,11 @@ spec:
                   mountPath: /data
                 - name: tmp
                   mountPath: /tmp
+                {{- if .Values.security.oidc.platformCa.configMapName }}
+                - name: platform-ca
+                  mountPath: /etc/platform-ca
+                  readOnly: true
+                {{- end }}
               resources:
                 requests:
                   memory: "256Mi"
@@ -186,4 +215,12 @@ spec:
                 claimName: {{ .Values.deployment.name }}-data
             - name: tmp
               emptyDir: {}
+            {{- if .Values.security.oidc.platformCa.configMapName }}
+            - name: platform-ca
+              configMap:
+                name: {{ .Values.security.oidc.platformCa.configMapName }}
+                items:
+                  - key: {{ .Values.security.oidc.platformCa.configMapKey | default "ca-certificates.crt" }}
+                    path: ca-certificates.crt
+            {{- end }}
 {{- end }}

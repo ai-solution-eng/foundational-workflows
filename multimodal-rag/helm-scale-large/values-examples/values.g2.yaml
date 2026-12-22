@@ -35,7 +35,7 @@ replicaCount: 4
 
 image:
   repository: ghcr.io/ai-solution-eng/multimodal-rag-mcp
-  tag: v7.2.0
+  tag: v7.3.1
   pullPolicy: IfNotPresent
 
 qdrant:
@@ -135,7 +135,7 @@ modelPool:
 models:
   embedder:
     name: RamManavalan/Qwen3-VL-Embedding-8B-FP8
-    url: https://qwen3-vl-embedding-8b.project-user-andrew-bydlon.serving.${DOMAIN_NAME}
+    url: https://qwen3-vl-embedding-8b.project-user-<USER>.serving.${DOMAIN_NAME}
     className: MultiModalEmbeddings
     extra:
       embedding_dim: 4096
@@ -149,18 +149,18 @@ models:
 
   reranker:
     name: Qwen/Qwen3-VL-Reranker-8B
-    url: https://qwen3-vl-reranker-8b.project-user-andrew-bydlon.serving.${DOMAIN_NAME}
+    url: https://qwen3-vl-reranker-8b.project-user-<USER>.serving.${DOMAIN_NAME}
     className: MultiModalReranker
     extra: {}
 
   vlm:
     name: Qwen/Qwen3.8-27B-FP8
-    url: https://qwen-38-27b.project-user-andrew-bydlon.serving.${DOMAIN_NAME}
+    url: https://qwen-38-27b.project-user-<USER>.serving.${DOMAIN_NAME}
     extra: {}
 
   asr:
     name: CohereLabs/cohere-transcribe-2.0
-    url: https://cohere-transcribe-2.project-user-andrew-bydlon.serving.${DOMAIN_NAME}
+    url: https://cohere-transcribe-2.project-user-<USER>.serving.${DOMAIN_NAME}
     extra: {}
 
 modelSecrets:
@@ -232,6 +232,12 @@ security:
   # Deployment-wide default shared playbook dataset (e.g. team-playbooks);
   # empty = no shared default. Callers without a personal binding use it.
   playbookDefault: 'team-playbooks'
+  # 2026-12-21 audit: /metrics is app-key-EXEMPT server-side and this profile
+  # renders a VirtualService — gate it with an API key. The ServiceMonitor
+  # auto-presents security.existingSecret (rag-platform-keys / RAG_API_KEY)
+  # when enabled; the gateway answers /metrics with 404 while metricsAuth is
+  # false.
+  metricsAuth: true
 
   oidc:
     enabled: true

@@ -6,6 +6,7 @@ metadata:
   namespace: {{ .Release.Namespace }}
   labels:
     app: {{ .Values.deployment.appName }}
+    app.kubernetes.io/component: api
 spec:
   type: {{ .Values.service.api.type }}
   ports:
@@ -23,6 +24,7 @@ metadata:
   namespace: {{ .Release.Namespace }}
   labels:
     app: {{ .Values.deployment.appName }}
+    app.kubernetes.io/component: mcp
 spec:
   type: {{ .Values.service.mcp.type }}
   ports:

@@ -11,6 +11,7 @@ only supplies the container object holding ``_client`` / ``collection_name`` /
 
 import asyncio
 import logging
+import math
 import os
 import threading
 import time
@@ -31,6 +32,66 @@ from multimodal_rag.utils.general_tools import cosine_sim
 
 logger = logging.getLogger(__name__)
 
+# ---------------------------------------------------------------------------
+# Guarded env parsing (wave-1 cross-validation P2)
+# ---------------------------------------------------------------------------
+# The thread pools below are sized from env vars AT MODULE IMPORT.  An
+# unguarded int(os.environ.get(...)) meant a typo in a ConfigMap
+# (RAG_LATE_POOL_SIZE=abc) raised ValueError while importing vector_store --
+# taking down api_server / mcp_server / the STM reaper instead of degrading to
+# the documented default.  These helpers catch malformed (non-numeric, blank,
+# non-finite) values and clamp numeric ones to a safe minimum, mirroring the
+# guarded parsing already used by RAG_LATE_QUERY_CACHE_ENTRIES and
+# MODEL_VLM_MAX_CONCURRENCY.  The env is still read per call, so config
+# changes apply on the next import/construction.
+
+_ENV_PARSE_WARNED: set[tuple[str, str]] = set()
+
+
+def _warn_bad_env(name: str, raw: str, default: float, *, kind: str = "an integer") -> None:
+    """Log once per (name, raw value) that an env var was ignored."""
+    key = (name, raw)
+    if key in _ENV_PARSE_WARNED:
+        return
+    _ENV_PARSE_WARNED.add(key)
+    logger.warning("Ignoring invalid %s=%r (expected %s); using %r", name, raw, kind, default)
+
+
+def _env_int(name: str, default: int, *, minimum: int = 1) -> int:
+    """Parse an integer env var safely: malformed/blank -> *default*, clamp to *minimum*.
+
+    ``QDRANT_POOL_SIZE`` / ``RAG_LATE_POOL_SIZE`` are read at import time for
+    the two thread pools, and ``RAG_LATE_REPROBE_S`` / ``RAG_HYBRID_REPROBE_S``
+    / ``QDRANT_QUERY_BATCH_SIZE`` at store construction; none of them may
+    crash the module or the request path on a bad ConfigMap value.
+    """
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return max(minimum, default)
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        _warn_bad_env(name, raw, default)
+        return max(minimum, default)
+    return max(minimum, value)
+
+
+def _env_float(name: str, default: float, *, minimum: float = 0.0) -> float:
+    """Parse a float env var safely: malformed/blank/non-finite -> *default*, clamp to *minimum*."""
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return max(minimum, default)
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        _warn_bad_env(name, raw, default, kind="a number")
+        return max(minimum, default)
+    if not math.isfinite(value):
+        _warn_bad_env(name, raw, default, kind="a finite number")
+        return max(minimum, default)
+    return max(minimum, value)
+
+
 # Dedicated thread pool for Qdrant I/O (batched searches, upserts, scrolls).
 # The sync Qdrant client performs network I/O that used to run either on the
 # event loop (freezing every concurrent request for the duration of a
@@ -39,8 +100,20 @@ logger = logging.getLogger(__name__)
 # Keeping Qdrant calls here gives them their own bounded lane; sized via
 # QDRANT_POOL_SIZE.  rag_system imports this pool for the same reason.
 _QDRANT_IO_POOL = ThreadPoolExecutor(
-    max_workers=max(1, int(os.environ.get("QDRANT_POOL_SIZE", "4"))),
+    max_workers=_env_int("QDRANT_POOL_SIZE", 4),
     thread_name_prefix="qdrant-io",
+)
+
+# Dedicated SMALL pool for the late-interaction rerank phase (Feature D,
+# perf audit 2026-12-21 M4).  The rerank does a blocking token-embedder HTTP
+# call (token vectors cannot come from the pooled document embedder) plus a
+# sidecar token-matrix fetch.  Running that on _QDRANT_IO_POOL let one slow
+# token-embedder call occupy a Qdrant IO worker and starve ordinary searches,
+# so the batcher runs the late phase here instead -- the Qdrant pool is free
+# as soon as the core batch query returns.  Sized via RAG_LATE_POOL_SIZE.
+_LATE_IO_POOL = ThreadPoolExecutor(
+    max_workers=_env_int("RAG_LATE_POOL_SIZE", 2),
+    thread_name_prefix="late-io",
 )
 
 
@@ -833,6 +906,12 @@ class _QdrantBatcher:
 
     Each caller awaits a ``Future`` and receives its individual result list
     — the batching is transparent.
+
+    Two executors (perf audit 2026-12-21 M4): the core Qdrant batch runs on
+    ``_QDRANT_IO_POOL``; when *late_fn* is supplied the late-interaction
+    rerank (blocking token-embedder HTTP + sidecar fetch) runs AFTER it on
+    the dedicated ``_LATE_IO_POOL``, so a slow token embedder cannot hold a
+    Qdrant IO worker.  Without *late_fn* the single-phase behaviour is kept.
     """
 
     def __init__(
@@ -840,8 +919,10 @@ class _QdrantBatcher:
         search_fn: "Callable[[list[tuple[list[float], int, bool, dict[str, Any] | None, str | None, RrfParams | None]]], list[list[tuple[Document, float]]]]",
         max_batch_size: int = 32,
         max_wait_ms: float = 5.0,
+        late_fn: "Callable[[list[tuple[list[float], int, bool, dict[str, Any] | None, str | None, RrfParams | None]], list[list[tuple[Document, float]]]], list[list[tuple[Document, float]]]] | None" = None,
     ) -> None:
         self._search_fn = search_fn
+        self._late_fn = late_fn
         self._max_batch_size = max(1, max_batch_size)
         self._max_wait = max(0.001, max_wait_ms / 1000.0)
         self._queue: list[
@@ -919,7 +1000,22 @@ class _QdrantBatcher:
         futs = [f for _, _, _, _, _, _, f in batch]
 
         loop = asyncio.get_running_loop()
-        exec_fut = loop.run_in_executor(_QDRANT_IO_POOL, self._search_fn, queries)
+        if self._late_fn is None:
+            exec_fut: asyncio.Future[list[list[tuple[Document, float]]]] = loop.run_in_executor(
+                _QDRANT_IO_POOL, self._search_fn, queries
+            )
+        else:
+            # Two phases on two lanes (perf M4): core Qdrant IO on the Qdrant
+            # pool, then the late rerank (token-embed HTTP + sidecar fetch) on
+            # the dedicated late pool.  The Qdrant worker is released before
+            # the embedder round trip starts.
+            late_fn = self._late_fn
+
+            async def _core_then_late() -> list[list[tuple[Document, float]]]:
+                core = await loop.run_in_executor(_QDRANT_IO_POOL, self._search_fn, queries)
+                return await loop.run_in_executor(_LATE_IO_POOL, late_fn, queries, core)
+
+            exec_fut = asyncio.ensure_future(_core_then_late())
 
         # Settle every caller's future from the executor result — even if the
         # task that triggered this flush is cancelled (e.g. a client disconnect),
@@ -997,7 +1093,7 @@ class QdrantVectorStore(VectorStore):
         self.late_state_path = late_state_path
         self._late_state: dict[str, Any] | None = None
         self._late_state_at: float = 0.0
-        self._late_reprobe_s = max(1, int(os.environ.get("RAG_LATE_REPROBE_S", "60")))
+        self._late_reprobe_s = _env_int("RAG_LATE_REPROBE_S", 60)
         # Serializes Qdrant calls on the in-process LOCAL backend, which has
         # no internal locking — concurrent writers (the Wave-4 parallel ingest
         # workers + the batch consumer) corrupt its state ("bad parameter or
@@ -1013,7 +1109,7 @@ class QdrantVectorStore(VectorStore):
         # before a Recreate (on this or any other worker/pod) must re-probe
         # and adopt the rebuilt collection's bm25 lane without a restart.
         self._bm25_probed_at: float = 0.0
-        self._reprobe_s = max(1, int(os.environ.get("RAG_HYBRID_REPROBE_S", "60")))
+        self._reprobe_s = _env_int("RAG_HYBRID_REPROBE_S", 60)
         # The dense lane's detected vector NAME on bm25-capable collections -
         # lets stores constructed against the legacy unnamed vector target the
         # named dense lane correctly after a Recreate.
@@ -1029,8 +1125,8 @@ class QdrantVectorStore(VectorStore):
         # Dynamic query batcher for concurrent similarity searches.
         # One batcher per event loop — same pattern as the embedding batcher
         # in model_adapters.py.
-        self._batcher_max_size = int(os.environ.get("QDRANT_QUERY_BATCH_SIZE", "32"))
-        self._batcher_max_wait_ms = float(os.environ.get("QDRANT_QUERY_BATCH_WAIT_MS", "5"))
+        self._batcher_max_size = _env_int("QDRANT_QUERY_BATCH_SIZE", 32)
+        self._batcher_max_wait_ms = _env_float("QDRANT_QUERY_BATCH_WAIT_MS", 5.0, minimum=0.0)
         self._batchers: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, _QdrantBatcher] = (
             weakref.WeakKeyDictionary()
         )
@@ -1902,7 +1998,8 @@ class QdrantVectorStore(VectorStore):
         batcher = self._batchers.get(loop)
         if batcher is None:
             batcher = _QdrantBatcher(
-                search_fn=self.similarity_search_with_score_by_vector_batch,
+                search_fn=self._similarity_search_batch_core,
+                late_fn=self._apply_late_interaction,
                 max_batch_size=self._batcher_max_size,
                 max_wait_ms=self._batcher_max_wait_ms,
             )
@@ -2090,7 +2187,10 @@ class QdrantVectorStore(VectorStore):
         q_tokens: dict[int, list[list[float]]] = {}
         if text_by_idx:
             order = sorted(text_by_idx)
-            matrices = embedder.embed_tokens([text_by_idx[i] for i in order])
+            # Cached + bounded: an identical (embedder identity, query) pair is
+            # served from memory instead of re-running the token embedder
+            # (perf audit 2026-12-21, M4).
+            matrices = late_lane.embed_query_tokens(embedder, [text_by_idx[i] for i in order])
             for i, matrix in zip(order, matrices):
                 if matrix:
                     q_tokens[i] = matrix

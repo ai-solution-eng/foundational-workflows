@@ -50,6 +50,8 @@ from datetime import UTC, datetime
 from itertools import combinations
 from typing import Any
 
+import numpy as np
+
 #: Kinds a lifecycle pass must NEVER auto-archive.  A playbook's value is its
 #: empirical counters: archiving the record destroys the evidence, so a
 #: playbook is retired by a human or by the promotion gate, never by decay.
@@ -292,6 +294,30 @@ def _embedding_cosine(a: Any, b: Any) -> float | None:
     return dot / (norm_a * norm_b)
 
 
+def _embedding_unit_vector(value: Any) -> np.ndarray | None:
+    """Unit-normalised embedding array, or None when unusable.
+
+    Same validity rules as :func:`_embedding_cosine` (non-empty 1-D numeric
+    sequence, finite non-zero norm) so an unusable embedding still falls back
+    to the lexical cosine for every pair.  Pre-normalising ONCE per record is
+    the L4 fix (perf audit 2026-12-21): the old pair scan re-scaled BOTH
+    vectors inside ``_embedding_cosine`` for every pair (O(n^2) redundant
+    work).
+    """
+    if not isinstance(value, (list, tuple)) or not value:
+        return None
+    try:
+        arr = np.asarray(value, dtype=np.float64)
+    except (TypeError, ValueError):
+        return None
+    if arr.ndim != 1 or arr.size == 0:
+        return None
+    norm = float(np.linalg.norm(arr))
+    if not np.isfinite(norm) or norm == 0.0:
+        return None
+    return arr / norm
+
+
 def _markers(text: str) -> set[str]:
     lowered = _WS_RE.sub(" ", text.lower())
     found: set[str] = set()
@@ -355,12 +381,38 @@ def _contradictions(
         (record, _lexical_features(record.get("text") or ""), _markers(record.get("text") or ""))
         for record in records
     ]
+    # L4 (perf audit 2026-12-21): pre-normalise every embedding ONCE and score
+    # same-dimension pairs with one numpy matmul per dimension group instead of
+    # re-normalising BOTH vectors inside the O(n^2) loop (the old shape called
+    # _embedding_cosine per pair).  Pairs with an unusable embedding or differing
+    # dimensions still fall back to the lexical cosine, exactly like
+    # _embedding_cosine returning None.
+    unit_vectors: list[np.ndarray | None] = []
+    dim_indices: dict[int, list[int]] = {}
+    for idx, (record, _feat, _markers_) in enumerate(features):
+        unit = _embedding_unit_vector(record.get("embedding"))
+        unit_vectors.append(unit)
+        if unit is not None:
+            dim_indices.setdefault(int(unit.size), []).append(idx)
+    sim_by_dim: dict[int, np.ndarray] = {}
+    position_in_dim: dict[int, tuple[int, int]] = {}  # global idx -> (dim, row)
+    for dim, idxs in dim_indices.items():
+        unit_matrix = np.vstack([unit_vectors[i] for i in idxs])  # type: ignore[misc]
+        sim_by_dim[dim] = unit_matrix @ unit_matrix.T
+        for row, i in enumerate(idxs):
+            position_in_dim[i] = (dim, row)
     found: list[dict] = []
-    for (record_a, feat_a, markers_a), (record_b, feat_b, markers_b) in combinations(features, 2):
+    for i, j in combinations(range(len(features)), 2):
         if len(found) >= cap:
             stats["contradictions_truncated"] = True
             break
-        similarity = _embedding_cosine(record_a.get("embedding"), record_b.get("embedding"))
+        record_a, feat_a, markers_a = features[i]
+        record_b, feat_b, markers_b = features[j]
+        similarity: float | None = None
+        where_i = position_in_dim.get(i)
+        where_j = position_in_dim.get(j)
+        if where_i is not None and where_j is not None and where_i[0] == where_j[0]:
+            similarity = float(sim_by_dim[where_i[0]][where_i[1], where_j[1]])
         if similarity is None:
             similarity = _lexical_cosine_counts(feat_a, feat_b)
         if similarity < threshold:

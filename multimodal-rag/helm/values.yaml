@@ -42,7 +42,7 @@ replicaCount: 1
 
 image:
   repository: ghcr.io/ai-solution-eng/multimodal-rag-mcp
-  tag: v7.2.0
+  tag: v7.3.1
   pullPolicy: IfNotPresent
   # Optional content pin (P3-7, 2026-11-10 audit): when set, EVERY workload
   # (API, MCP sidecar, embed-batcher, all cron jobs) renders
@@ -64,6 +64,21 @@ qdrant:
   # contents to 1000:1000) crash-loops qdrant on restart. Fresh installs
   # with an empty PVC can set true — the STS then renders runAsNonRoot +
   # uid/gid/fsGroup 1000. seccompProfile (RuntimeDefault) is ALWAYS on.
+  # 2026-12-21 audit: Qdrant API key (QDRANT__SERVICE__API_KEY on the qdrant
+  # pod, QDRANT_API_KEY on every client workload). Chart-managed Secret
+  # GENERATES a sticky key on first install when both apiKey and the stored
+  # value are empty (same contract as redis.password); set apiKey to pin your
+  # own. In modelSecrets.existingSecret mode the user Secret's QDRANT_API_KEY
+  # (or this seed) governs and the chart never invents material. Because the
+  # chart always deploys qdrant, an empty key is only reached via the explicit
+  # opt-out below (or a user Secret that omits the key).
+  apiKey: ''
+  # Explicit opt-OUT of the generated key: true renders an empty
+  # QDRANT_API_KEY and omits QDRANT__SERVICE__API_KEY (qdrant open) — for an
+  # external/unauthenticated qdrant or a like-for-like pre-audit posture.
+  # Keep false: without the key any pod in the namespace can read/overwrite/
+  # delete embeddings+metadata through the qdrant API.
+  allowUnauthenticated: false
   runAsNonRoot: false
   image:
     repository: qdrant/qdrant
@@ -194,6 +209,14 @@ rag:
   captionWithAsr: true
   captionWithVlm: true
   remote: false
+  # Late rework (2026-12-21, sec-supply #3): remote model endpoint TLS
+  # verification. Default false = VERIFY ON against the system CA store (a
+  # missing/unusable CA bundle for a remote TLS endpoint fails closed;
+  # security.oidc.platformCa wires REMOTE_CA_BUNDLE to pin a private CA).
+  # Set true ONLY as an explicit opt-in to DISABLE verification (renders env
+  # REMOTE_TLS_INSECURE: "true") for self-signed remote peers with no usable
+  # CA — prefer platformCa; this re-opens the MITM exposure.
+  remoteInsecureTls: false
   dedupThreshold: 0.995
   # Ingest-time contextual retrieval: true = NEW datasets stamp contextual:true
   # (one small LLM call per text chunk); existing datasets are untouched.
@@ -214,9 +237,35 @@ rag:
   # anything above 1000 (RAG_PREFETCH_FLOOR env under the hood).
   prefetchFloor: 200
 
+# Per-result dense-cosine stamping ("embedding_score") — mirror of
+# helm-scale-large's app.hybridEmbeddingScores.  OFF: the hybrid RRF fusion
+# already fixes the ranking server-side, so this score is display metadata
+# only — computing it asks Qdrant to return each candidate's full dense vector
+# for a client-side cosine (~1.4s/search at the large chart's 200-candidate
+# prefetch floor). Leave off unless a UI needs the number. Rendered as
+# RAG_HYBRID_EMBEDDING_SCORES (0 = off).
+app:
+  hybridEmbeddingScores: false
+
 mcp:
   enabled: true
   port: 9090
+  # 2026-12-21 audit (DNS-rebinding protection, MCP_HOSTNAME / MCP_EXTRA_ALLOWED_HOSTS):
+  # MCP DNS-rebinding protection activates only when MCP_HOSTNAME and/or
+  # MCP_EXTRA_ALLOWED_HOSTS is non-empty (the SDK matches the Host header
+  # verbatim or via host:*). MCP_HOSTNAME is the public FQDN callers use in
+  # Host; empty = derived from ezua.virtualService.endpoint while ezua + the
+  # VirtualService render. The chart ALWAYS adds the four in-cluster
+  # service-DNS spellings of <deployment.name>-mcp as :* wildcards (see
+  # templates/configmap.yaml). Set hostname when clients use another public
+  # name; without any of these wired, protection stays OFF for the chart's
+  # non-loopback 0.0.0.0 MCP bind.
+  hostname: ''
+  # Extra Host-header allowlist entries appended to the derived in-cluster
+  # spellings (e.g. "my-mcp.example.com" or "my-mcp.example.com:*"). The bare
+  # public FQDN belongs in hostname above (it also drives allowed_origins);
+  # use this for additional names/ports only.
+  extraAllowedHosts: []
   # OPTIONAL MCP API-key auth: with existingSecret set, every /mcp request needs
   # a valid key (X-API-Key or Bearer). Empty = MCP runs open (loud warning).
   apiKey:
@@ -337,9 +386,13 @@ security:
   # P3 (2026-11-20 audit): /metrics is app-key-EXEMPT server-side and the
   # VirtualService routes it externally under SSO — with metricsAuth: false
   # any SSO-authenticated session can read the deployment's metrics
-  # (topology, dataset names, request rates). Set true (+ metrics
-  # .serviceMonitorBearerSecret) whenever the ServiceMonitor or external
-  # routing is on; keep false ONLY while scrapes are in-cluster-only.
+  # (topology, dataset names, request rates). 2026-12-21 hardening: while
+  # metricsAuth is false, templates/virtualservice.yaml answers exact /metrics
+  # with 404 at the gateway (in-cluster ServiceMonitor scrapes are unaffected);
+  # set true to gate /metrics with an API key — the ServiceMonitor then
+  # auto-presents the chart-managed RAG_API_KEY (or security.existingSecret)
+  # as its bearer unless metrics.serviceMonitorBearerSecret is set explicitly.
+  # Keep false ONLY while scrapes are in-cluster-only.
   metricsAuth: false
   # OIDC JWT as a SECOND credential for the same registry identity: a verified
   # Bearer JWT maps to the user's minted key. Issuer REQUIRED; never admin.
@@ -374,13 +427,16 @@ security:
       cookieSecure: true
     # Platform private-CA bundle (PEM ConfigMap, e.g. the platform's
     # ezaf-root-ca): when set, the chart mounts it and points REMOTE_CA_BUNDLE
-    # at it — TLS verification for the OIDC/SSO fetches AND for every REMOTE
-    # model endpoint. P2-30 (2026-11-20 audit): WITHOUT it remote model
-    # clients run verify=False (PCAI's self-signed-ingress legacy default),
-    # leaving bearer API keys open to MITM — set this as soon as the platform
-    # CA ConfigMap name is known. The bundle is read at IMPORT time, so
-    # setting it needs a pod restart. Empty = not mounted (default render
-    # byte-identical).
+    # at it — trusted for the OIDC/SSO fetches AND pinned as the CA bundle for
+    # every REMOTE model endpoint. Remote model TLS verification is ON by
+    # default (system trust store); for PCAI's self-signed ingress set this to
+    # the platform CA ConfigMap name (preferred). A configured bundle path that
+    # is missing/unreadable fails closed at startup (RuntimeError), and a
+    # self-signed endpoint without a trusted CA fails verification, unless
+    # rag.remoteInsecureTls: true (env REMOTE_TLS_INSECURE) explicitly disables
+    # verification — reserved for self-signed peers with no usable CA. The
+    # bundle is read at IMPORT time, so setting it needs a pod restart. Empty =
+    # not mounted (default render byte-identical).
     platformCa:
       configMapName: ''
       configMapKey: ca-certificates.crt
@@ -400,7 +456,9 @@ metrics:
   # enabling adds exactly ONE new object to the render.
   prometheusRule: false
   # With metricsAuth on: a Secret whose <key> holds a valid API key, presented as
-  # the scrape bearer. Empty = no token (only valid while metricsAuth is off).
+  # the scrape bearer. Leave BOTH empty and the ServiceMonitor automatically
+  # presents the chart-managed RAG_API_KEY (or security.existingSecret /
+  # existingSecretApiKey) as its bearer token.
   serviceMonitorBearerSecret: ''
   serviceMonitorBearerSecretKey: RAG_API_KEY
 
@@ -487,6 +545,14 @@ networkPolicy:
   # empty probeExceptCidrs (the render fails).
   probeCidrs: []
   probeExceptCidrs: []
+  # 2026-12-21 wave-1 rework: explicit opt-out from the probe-relief render
+  # guard. With networkPolicy.enabled=true the render FAILS when probeCidrs is
+  # empty (zero ipBlock rules => node-originated kubelet probes / kubectl
+  # port-forward are denied on strict CNIs for every selected workload: app,
+  # qdrant, redis, embed-batcher). Set probeCidrs to your node IPs/CIDRs
+  # (optionally probeExceptCidrs to carve the pod CIDR back out) — or set this
+  # true ONLY if your CNI exempts host-originated traffic / you accept the risk.
+  allowNoProbeRelief: false
 
 
 # Seconds a cron tick waits for qdrant /readyz before failing the tick.

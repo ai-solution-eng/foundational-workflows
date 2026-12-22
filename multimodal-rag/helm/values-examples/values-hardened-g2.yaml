@@ -4,12 +4,17 @@
 # Owner: Andrew Bydlon
 # Email: andrew.bydlon@hpe.com
 # ============================================================================
+# NOTE (2026-12-21): every site-specific value below is a PLACEHOLDER — fill in
+# your cluster's client namespaces and node IPs before pasting this overlay.
 
 # ============================================================================
 # PCAI Networking
 # ============================================================================
 
-# The VirtualService stays rendered (browser path unchanged); the Qdrant StatefulSet is NOT selected.
+# The VirtualService stays rendered (browser path unchanged). Once
+# networkPolicy.enabled is true the chart's networkpolicy.yaml also selects the
+# co-deployed Qdrant, Redis and embed-batcher pods and admits only this
+# release's workloads; arbitrary in-namespace pods are no longer admitted.
 ezua:
   virtualService:
     enabled: true
@@ -19,25 +24,22 @@ networkPolicy:
   sameNamespace: true
   authorizedClients:
     namespaces:
-      - pcai-llm            # LLM Gateway relay (in-cluster MCP relay)
-      - dsh-web-helm        # DSH web (live gateway allowlist)
-      - owebui0-11-0        # OWUI instance on the live gateway allowlist
-      - opencode-web-helm   # OpenCode web
-      - prometheus         # the ACTUAL Prometheus scraper — NOT the `monitoring` ns;
-                            # omit it and Prometheus up=0 within one scrape interval.
-      - monitoring          # /metrics scraping (ServiceMonitor) — omit and it dies SILENTLY.
+      - <LLM_GATEWAY_NAMESPACE>     # the MCP relay's namespace (e.g. the LLM gateway)
+      - <WEB_UI_NAMESPACE>          # DSH web / OWUI / OpenCode frontends that call MCP
+      - <PROMETHEUS_NAMESPACE>      # the ACTUAL Prometheus scraper namespace — NOT
+                                    # necessarily "monitoring"; omit it and Prometheus
+                                    # up=0 within one scrape interval.
   # USER-FACING: the gateway rule stays ON — VS routes (/, /mcp, batch-upload) arrive via the edge.
   allowEzafGatewayIngress: true
   ingressGatewayNamespace: istio-system
 
   ingressGatewayLabels:
     app: istio-ingressgateway   # live edge-pod label (NOT app=ezaf-gateway)
-  # Kubelet probes originate at the NODE: allow node IPs only; pod traffic stays zone-governed.
+  # Kubelet probes originate at the NODE: allow one /32 per node; pod traffic
+  # stays zone-governed. Replace with your cluster's node IPs (one /32 each).
   probeCidrs:
-    - 172.28.1.61/32
-    - 172.28.1.62/32
-    - 172.28.1.63/32
-    - 172.28.1.161/32
-    - 172.28.1.162/32
+    - <NODE_IP_1>/32
+    - <NODE_IP_2>/32
+    - <NODE_IP_3>/32
   # Empty with per-node /32 allows: ipBlock.except must be a strict subset of the cidr.
   probeExceptCidrs: []

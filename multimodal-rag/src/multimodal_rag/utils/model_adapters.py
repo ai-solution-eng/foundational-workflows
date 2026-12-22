@@ -1562,7 +1562,12 @@ class MultiModalEmbeddings:
         one ``/v1/embeddings`` call to the embedding endpoint, so batch size
         does not depend on the number of app processes.
         """
-        resp = await self._batch_http_client().post(self._batch_url, json={"text": text})
+        # Shared-batcher auth: when EMBED_BATCHER_TOKEN is configured on both
+        # the app and the batcher, present it as X-Embed-Batcher-Token.  Unset
+        # keeps the historical header-less request unchanged.
+        token = (os.environ.get("EMBED_BATCHER_TOKEN") or "").strip()
+        headers = {"X-Embed-Batcher-Token": token} if token else None
+        resp = await self._batch_http_client().post(self._batch_url, json={"text": text}, headers=headers)
         resp.raise_for_status()
         return resp.json()["embedding"]
 

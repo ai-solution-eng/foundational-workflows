@@ -1,4 +1,10 @@
 {{- if .Values.backups.enabled }}
+{{- /* 2026-12-21 audit: render-time guard (mirrors watched-sources' sources
+       guard). An empty bucket rendered before and failed every tick at
+       runtime; fail the render instead. */ -}}
+{{- if not .Values.backups.bucket }}
+{{-   fail "backups.enabled=true but backups.bucket is empty — set backups.bucket (e.g. s3://my-bucket) or leave backups.enabled=false (an empty bucket makes every tick fail at runtime)" }}
+{{- end }}
 # Opt-in scheduled dataset backups: exports every dataset via
 # GET /api/datasets/{name}/export and uploads the .tar.gz to the configured
 # S3/MinIO bucket (reuses the app image's httpx + boto3 and the existing S3_*

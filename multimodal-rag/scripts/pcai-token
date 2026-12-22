@@ -30,6 +30,10 @@
 #   PCAI_NAMESPACE   override the target namespace (default: from token claims)
 #   PCAI_RAG_URL     RAG service base URL for `whoami` (deployment-specific)
 #   PCAI_TOKEN_FILE  read the token from a local file instead of the cluster
+#   PCAI_CA_BUNDLE   CA bundle for whoami's TLS check (falls back to
+#                    RAG_CA_BUNDLE, then ~/.config/opencode/pcai-aie-root-ca.crt,
+#                    then the system trust store).  TLS verification is always
+#                    on: `-k` is never used and a bad explicit bundle fails closed.
 #
 # Install:  install -m 0755 scripts/pcai-token ~/.local/bin/pcai-token
 #
@@ -49,8 +53,19 @@ set -euo pipefail
 
 PROG="pcai-token"
 
+# Temp 0600 files carry the JWT / Authorization header so the token never
+# appears in argv (world-readable via /proc on a shared jump host).
+TOKEN_FILE=""
+HDR_FILE=""
+cleanup() {
+  [ -n "$TOKEN_FILE" ] && rm -f "$TOKEN_FILE"
+  [ -n "$HDR_FILE" ] && rm -f "$HDR_FILE"
+  return 0
+}
+trap cleanup EXIT
+
 usage() {
-  sed -n '2,45p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,51p' "$0" | sed 's/^# \{0,1\}//'
   exit 0
 }
 
@@ -180,13 +195,15 @@ else
   # The token's own claims name the user's project namespace — if we found
   # the token somewhere ELSE (context default, discovery list), RE-TARGET the
   # token's home namespace so per-namespace tools behave naturally.
-  CLAIM_NS="$(python3 - "$TOKEN" <<'PYEOF'
+  # Token piped on stdin, never argv (python would expose it in /proc).
+  CLAIM_NS="$(printf '%s' "$TOKEN" | python3 -c '
 import base64, json, sys
-parts = sys.argv[1].split(".")
-pad = parts[1] + "=" * (-len(parts[1]) % 4)
-print(json.loads(base64.urlsafe_b64decode(pad)).get("namespace", ""))
-PYEOF
-)" || CLAIM_NS=""
+tok = sys.stdin.read().strip()
+parts = tok.split(".")
+if len(parts) == 3:
+    pad = parts[1] + "=" * (-len(parts[1]) % 4)
+    print(json.loads(base64.urlsafe_b64decode(pad)).get("namespace", ""))
+' 2>/dev/null)" || CLAIM_NS=""
   if [ -n "$CLAIM_NS" ] && [ "$CLAIM_NS" != "$NS" ] && [ -z "${PCAI_NAMESPACE:-}" ]; then
     # Re-fetch from the token's home namespace (same rotation source the
     # user's notebooks mount) — fall back silently to what we have.
@@ -197,10 +214,15 @@ fi
 NS="${NS:-${PCAI_NAMESPACE:-unknown}}"
 
 # --- validate + summarize ----------------------------------------------------
-INFO="$(python3 - "$TOKEN" <<'PYEOF'
+# The JWT is read from a 0600 temp file, never python's argv.
+TOKEN_FILE="$(mktemp "${TMPDIR:-/tmp}/pcai-token-jwt.XXXXXX")"
+chmod 600 "$TOKEN_FILE"
+printf '%s' "$TOKEN" >"$TOKEN_FILE"
+INFO="$(python3 - "$TOKEN_FILE" <<'PYEOF'
 import base64, json, sys, time
 
-tok = sys.argv[1].strip()
+with open(sys.argv[1]) as fh:
+    tok = fh.read().strip()
 parts = tok.split(".")
 if len(parts) != 3:
     sys.stderr.write("pcai-token: value is not a JWT\n"); sys.exit(1)
@@ -226,7 +248,38 @@ case "${1:-token}" in
     RAG_URL="${PCAI_RAG_URL:?pcai-token: set PCAI_RAG_URL (the deployment base URL) to use whoami}"
     echo "GET $RAG_URL/api/oidc-session" >&2
     echo "$INFO" >&2
-    exec curl -sk -H "Authorization: Bearer $TOKEN" "$RAG_URL/api/oidc-session"
+    # TLS verification is ALWAYS on (never -k).  Explicit CA bundle > platform
+    # default bundle > system trust store; an explicit bundle that is missing
+    # fails closed with a clear message before any request is made.
+    CURL_TLS=()
+    ca=""
+    for cand in "${PCAI_CA_BUNDLE:-}" "${RAG_CA_BUNDLE:-}"; do
+      if [ -n "$cand" ]; then ca="$cand"; break; fi
+    done
+    if [ -n "$ca" ]; then
+      if [ ! -f "$ca" ]; then
+        echo "$PROG: CA bundle '$ca' not found -- refusing whoami: TLS verification would be broken." >&2
+        exit 1
+      fi
+      CURL_TLS=(--cacert "$ca")
+      echo "TLS: verifying with CA bundle $ca" >&2
+    elif [ -f "${HOME}/.config/opencode/pcai-aie-root-ca.crt" ]; then
+      CURL_TLS=(--cacert "${HOME}/.config/opencode/pcai-aie-root-ca.crt")
+      echo "TLS: verifying with platform CA ${HOME}/.config/opencode/pcai-aie-root-ca.crt" >&2
+    else
+      echo "TLS: verifying against the system trust store (set PCAI_CA_BUNDLE=<pcai-aie-root-ca.crt> if the platform CA is not trusted)" >&2
+    fi
+    # Bearer token never in curl argv: stage the Authorization header in a
+    # 0600 file and pass it with -H @file.
+    HDR_FILE="$(mktemp "${TMPDIR:-/tmp}/pcai-token-header.XXXXXX")"
+    chmod 600 "$HDR_FILE"
+    printf 'Authorization: Bearer %s\n' "$TOKEN" >"$HDR_FILE"
+    rc=0
+    curl "${CURL_TLS[@]}" -sS -H @"$HDR_FILE" "$RAG_URL/api/oidc-session" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+      echo "$PROG: whoami failed (curl exit $rc) -- if this is a certificate error, set PCAI_CA_BUNDLE=<pcai-aie-root-ca.crt>" >&2
+    fi
+    exit "$rc"
     ;;
   token|"")
     echo "$INFO" >&2

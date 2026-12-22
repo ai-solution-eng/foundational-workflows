@@ -30,6 +30,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any, Optional
+from urllib.parse import urljoin, urlsplit
 
 import httpx2
 from pydantic import BaseModel, Field
@@ -152,6 +153,70 @@ class _ClientView:
 async def _shared_client(timeout: float = 30.0, follow_redirects: bool = False) -> AsyncIterator[_ClientView]:
     """Yield a per-call view over the process-wide client (never closes it)."""
     yield _ClientView(timeout, follow_redirects)
+
+
+# ── Same-origin guard for caller-supplied file URLs ────────────────────────
+# File refs come from the chat request (__files__, body["files"],
+# metadata.files), so their "url" is caller-controlled.  Fetching it blindly
+# let a crafted request make the filter issue a GET to any host (SSRF into
+# cluster/internal services) and inject the response into the model context.
+# Only relative paths resolved against the request base, or absolute http(s)
+# URLs whose origin (scheme+host+port) matches that base, are fetched; every
+# redirect hop is re-validated the same way and never followed off-origin.
+_FILE_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+_MAX_FILE_REDIRECTS = 5
+
+
+def _url_origin(url: str) -> tuple[str, str, int] | None:
+    """Return (scheme, host, port) for an http(s) URL, else None."""
+    try:
+        parts = urlsplit(url)
+        scheme = parts.scheme.lower()
+        if scheme not in ("http", "https"):
+            return None
+        host = (parts.hostname or "").lower()
+        if not host:
+            return None
+        port = parts.port
+    except ValueError:
+        return None
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    return (scheme, host, port)
+
+
+def _is_same_origin_url(url: str, base: str) -> bool:
+    """True when *url* is an http(s) URL on the same origin as *base*.
+
+    Rejects non-http(s) schemes, foreign hosts/ports, and URLs carrying
+    userinfo (https://user:pass@host/...), which would leak credentials to
+    the target.
+    """
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return False
+    if parts.username or parts.password:
+        return False
+    origin = _url_origin(url)
+    base_origin = _url_origin(base)
+    return origin is not None and origin == base_origin
+
+
+def _resolve_file_url(url: str, base: str) -> str | None:
+    """Resolve a file_ref URL against *base*, allowing only same-origin URLs.
+
+    Relative paths (leading "/") keep the original base+path behaviour;
+    absolute URLs are accepted only when they are http(s) and already point
+    at the base origin.  Anything else returns None (caller skips the file).
+    """
+    if not isinstance(url, str):
+        return None
+    url = url.strip()
+    if not url or any(ch in url for ch in "\r\n\t"):
+        return None
+    candidate = f"{base.rstrip('/')}{url}" if url.startswith("/") else url
+    return candidate if _is_same_origin_url(candidate, base) else None
 
 
 # ── Module-level flag ──────────────────────────────────────────────────────
@@ -594,8 +659,14 @@ class Filter:
     async def _fetch_file_bytes(file_ref: dict, request) -> Optional[bytes]:
         """Fetch a file's raw bytes from Open WebUI's internal file storage.
 
+        Only same-origin http(s) URLs are fetched: relative paths resolved
+        against `request.base_url`, or absolute URLs whose origin matches
+        it.  Redirects are NOT auto-followed; each Location hop is validated
+        against the same origin before the next GET.  A disallowed URL is
+        logged and skipped (never fetched).
+
         Returns ``None`` when the request object is unavailable, the URL is
-        missing, or the fetch fails (logged as warning).
+        missing/refused, or the fetch fails (logged as warning).
         """
         if request is None:
             logger.warning("No __request__ available — cannot fetch file bytes")
@@ -603,17 +674,48 @@ class Filter:
         url = file_ref.get("url", "")
         if not url:
             return None
+        fname = str(file_ref.get("filename", "file"))[:120]
         try:
             base = str(request.base_url).rstrip("/")
         except Exception:
             logger.warning("Could not extract base_url from request")
             return None
-        full_url = f"{base}{url}" if url.startswith("/") else url
+        full_url = _resolve_file_url(url, base)
+        if full_url is None:
+            logger.warning(
+                "SSRF guard: skipping file %r — URL is not a same-origin http(s) URL "
+                "for %s (got %.160r)",
+                fname,
+                base,
+                url,
+            )
+            return None
         try:
-            async with _shared_client(timeout=60.0, follow_redirects=True) as client:
-                resp = await client.get(full_url)
-                resp.raise_for_status()
-                return resp.content
+            current_url = full_url
+            async with _shared_client(timeout=60.0, follow_redirects=False) as client:
+                for hop in range(_MAX_FILE_REDIRECTS + 1):
+                    resp = await client.get(current_url)
+                    if resp.status_code in _FILE_REDIRECT_STATUSES:
+                        location = resp.headers.get("location") if resp.headers else None
+                        if not location:
+                            logger.warning("File fetch redirect without Location for %r; skipping", fname)
+                            return None
+                        next_url = urljoin(current_url, location)
+                        if not _is_same_origin_url(next_url, base):
+                            logger.warning(
+                                "SSRF guard: refusing cross-origin redirect for file %r "
+                                "(%s -> %.160r); skipping",
+                                fname,
+                                current_url,
+                                location,
+                            )
+                            return None
+                        current_url = next_url
+                        continue
+                    resp.raise_for_status()
+                    return resp.content
+                logger.warning("Too many redirects fetching file %r; skipping", fname)
+                return None
         except Exception:
             logger.warning("Failed to fetch file from %s", full_url, exc_info=True)
             return None
@@ -859,7 +961,7 @@ class Filter:
             if content:
                 lines.append(f"[Memory {i + 1}] (score: {score:.4f})\n{content}")
         context = "\n\n".join(lines)
-        logger.info("Memory recall: %d hit(s) for query '%.40s…'", len(results), query)
+        logger.debug("Memory recall: %d hit(s) for query '%.40s…'", len(results), query)
         return context
 
     async def _signal_recall_unavailable(self, emitter: Any = None) -> None:
@@ -1159,7 +1261,7 @@ class Filter:
             logger.warning("Memory store failed", exc_info=True)
             return None
 
-        logger.info("Memory stored in '%s': %.80s…", dataset_name, memory)
+        logger.debug("Memory stored in '%s': %.80s…", dataset_name, memory)
         return memory
 
     def _build_mcp_hint(

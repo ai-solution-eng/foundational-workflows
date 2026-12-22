@@ -36,6 +36,14 @@ data:
   RAG_CAPTION_WITH_ASR: {{ .Values.rag.captionWithAsr | quote }}
   RAG_CAPTION_WITH_VLM: {{ .Values.rag.captionWithVlm | quote }}
   RAG_REMOTE: {{ .Values.rag.remote | quote }}
+  {{- if .Values.rag.remoteInsecureTls }}
+  # Late rework (2026-12-21, sec-supply #3): EXPLICIT opt-in to disable TLS
+  # verification for remote model endpoints (self-signed peers / no usable CA).
+  # Rendered ONLY when rag.remoteInsecureTls is true (gated-feature rule: the
+  # default render is unchanged); prefer security.oidc.platformCa
+  # (REMOTE_CA_BUNDLE) instead.
+  REMOTE_TLS_INSECURE: "true"
+  {{- end }}
   RAG_DEDUP_THRESHOLD: {{ .Values.rag.dedupThreshold | quote }}
   # Per-lane Qdrant prefetch floor (vector_store._prefetch_floor; P1-2c,
   # 2026-11-10 audit).  Code default 200; RAG_PREFETCH_FLOOR above ~1000 is
@@ -67,6 +75,31 @@ data:
   # S3 / MinIO endpoint (not sensitive — just a URL).  Optional: leave
   # empty to use the default boto3 credential chain (IAM, ~/.aws/…).
   S3_ENDPOINT_URL: {{ (.Values.s3.endpointUrl) | default "" | quote }}
+  {{- if .Values.mcp.enabled }}
+  # -- MCP transport (DNS-rebinding) security (2026-12-21 audit) -----------
+  # Protection activates only when MCP_HOSTNAME and/or MCP_EXTRA_ALLOWED_HOSTS
+  # is non-empty; the MCP SDK matches the Host header verbatim or as host:*
+  # (Host carries the port). MCP_HOSTNAME = public FQDN (override mcp.hostname,
+  # else derived from ezua.virtualService.endpoint while ezua + VS render);
+  # MCP_EXTRA_ALLOWED_HOSTS = the four in-cluster service-DNS spellings of the
+  # MCP Service plus mcp.extraAllowedHosts. Wiring these turns protection ON
+  # for the chart's non-loopback 0.0.0.0 MCP bind without breaking
+  # service-DNS callers.
+  {{- $mcpHostname := .Values.mcp.hostname | default "" }}
+  {{- if and (not $mcpHostname) .Values.ezua.enabled .Values.ezua.virtualService.enabled }}
+  {{-   $mcpHostname = .Values.ezua.virtualService.endpoint | default "" }}
+  {{- end }}
+  {{- $mcpExtra := list
+        (printf "%s-mcp:*" .Values.deployment.name)
+        (printf "%s-mcp.%s:*" .Values.deployment.name .Release.Namespace)
+        (printf "%s-mcp.%s.svc:*" .Values.deployment.name .Release.Namespace)
+        (printf "%s-mcp.%s.svc.cluster.local:*" .Values.deployment.name .Release.Namespace) }}
+  {{- range (.Values.mcp.extraAllowedHosts | default list) }}
+  {{-   $mcpExtra = append $mcpExtra . }}
+  {{- end }}
+  MCP_HOSTNAME: {{ $mcpHostname | quote }}
+  MCP_EXTRA_ALLOWED_HOSTS: {{ join "," $mcpExtra | quote }}
+  {{- end }}
 
   # -- Security hardening (opt-in; see .Values.security) ----------------------
   INGEST_ALLOW_HOSTS: {{ .Values.security.ingestAllowHosts | default "" | quote }}

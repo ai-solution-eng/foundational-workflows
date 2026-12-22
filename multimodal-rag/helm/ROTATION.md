@@ -181,6 +181,14 @@ deleted). Nothing is auto-generated. Practical consequences:
   `security.existingSecret` semantics. An in-cluster upgrade whose NO source provides an
   embedder URL/API key fails the render (guard; offline `helm template` skips it).
 
+### Internal service-auth keys — `QDRANT_API_KEY`, `EMBED_BATCHER_TOKEN`, `REDIS_PASSWORD` (2026-12-21 audit)
+
+- **Chart-managed mode:** the chart generates a sticky value for each when empty (values seeds: `qdrant.apiKey` / `embedBatcher.token` / `redis.password`). The explicit opt-outs are `qdrant.allowUnauthenticated` / `embedBatcher.allowUnauthenticated` / `redis.allowUnauthenticated: true`.
+- **User-secret mode (`modelSecrets.existingSecret`): the chart NEVER generates them.** They must come from the user Secret — the full-scope template `helm*/values-examples/secrets.template.yaml` (and the G2 companion `helm-scale-large/values-examples/secrets.g2.yaml`) lists all three with `<FILL:...>` placeholders — or be pinned via the values seeds. An omitted `QDRANT_API_KEY` / `EMBED_BATCHER_TOKEN` is empty: Qdrant / the embed-batcher run **open**. (`REDIS_PASSWORD` left empty falls back to the chart-managed/stored value as before.)
+- **Rotating or enabling them needs a rollout for the stateful consumers:** app pods hot-reload mounted Secret files via the `CONFIG_DIR` watcher (~15 s), but the Qdrant StatefulSet (`QDRANT_API_KEY` → `QDRANT__SERVICE__API_KEY`) and Redis (`--requirepass`) read their env only at process start. After `kubectl apply`: `kubectl -n <ns> rollout restart deployment/<release> deployment/<release>-embed-batcher statefulset/<release>-qdrant`. CronJob pods read the Secret fresh on each run.
+- **Qdrant transport is plaintext** (chart default): the client pins `https=False` since 7.3.1, so setting `QDRANT_API_KEY` never implies TLS; a TLS-fronted Qdrant opts in with `QDRANT_HTTPS=true`. On 7.3.0 the key made qdrant-client default to `https=True` and every Qdrant call failed with `Tls handshake failed … WRONG_VERSION_NUMBER` while `/healthz` / `/readyz` stayed green.
+- **Verify after enabling:** `kubectl -n <ns> exec deploy/<release> -c rag-mcp-server -- env | grep -cE '^(QDRANT_API_KEY|EMBED_BATCHER_TOKEN)=.+'` → `2` on the large chart (`1` on base/medium, no batcher); an unauthenticated Qdrant request then returns 401/403.
+
 ---
 
 ## 4 · Rolling a deployment after changing key *provisioning* (not rotating values)

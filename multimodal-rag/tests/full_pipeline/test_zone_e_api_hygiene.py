@@ -475,13 +475,15 @@ def test_security_headers_on_auth_rejection(rest_client) -> None:
     assert hs.get("x-frame-options") == "DENY"
 
 
-def test_security_headers_do_not_break_the_embedded_key_page(rest_client) -> None:
-    """The homepage still embeds the deployment key for the legacy key mode."""
+def test_security_headers_do_not_break_the_public_page(rest_client) -> None:
+    """The homepage still renders under the security headers — and never
+    embeds the deployment key (audit 2026-12-21 Critical 2: the old legacy
+    single-key meta injection was removed; the SPA starts signed-out)."""
     client, _dm = rest_client
     resp = client.get("/")
     assert resp.status_code == 200
-    assert "rag-api-key" in resp.text
-    assert "test-deployment-key" in resp.text
+    assert "rag-api-key" not in resp.text
+    assert "test-deployment-key" not in resp.text
 
 
 def test_security_headers_disabled_by_env(rest_client, monkeypatch) -> None:

@@ -70,10 +70,13 @@ came from without re-reading a transcript. Memories written before 2026-10-17 al
   The comparison is against every point in the collection, per chunk.
 - **Deletion is explicit.** `delete_memory` takes `memory_id` values from a prior
   `search_memory` / `list_memories` result — there is no query-directed deletion, so an
-  agent can only remove what it has seen listed. A read-only grant (D26) refuses the delete.
+  agent can only remove what it has seen listed. `search_memory` emits each hit’s Qdrant
+  point id as `memory_id` (the private `_point_id` transport key is stripped);
+  `list_memories` lists `memory_id` per row as well. A read-only grant (D26) refuses the delete.
   Each id is located in the personal memory dataset or the playbook dataset (shared first)
   and the normal write gate applies on the scope that owns it (§ 3.7); the narrow
-  shared-playbook score/emit allowance does **not** permit deletion.
+  shared-playbook scoring allowance does **not** permit emitting, superseding or deleting a
+  shared playbook.
 - **A write-capability probe exists for automated writers.** `memory_status()` reports
   `{memory_available, dataset, writable, unlocked, detail, playbooks_enabled,
   playbook_dataset}` for the current caller with no side effects (no unlock-cache write, no
@@ -519,9 +522,12 @@ may score **once** an applied playbook the gateway did not score (one you recall
 or applied in a turn with no gateway tool evidence).
 
 Who may score: the **deployment default** playbook dataset is scoreable by any caller who
-can **read** it (the narrow score/emit allowance — the same allowance lets them emit new
-playbooks into it); a custom playbook dataset requires normal write access on it, and
-deletion always requires write/admin. Counter updates hold both the in-process
+can **read** it (the narrow read-to-score allowance); a custom playbook dataset requires
+normal write access on it. Who may emit or supersede: only a caller with normal **write**
+access on the target dataset — the allowance covers `record_playbook_outcome` on an
+existing record, never emitting a new playbook or superseding one (a read-only caller's
+`add_memory(kind="playbook")` aimed at the default is refused, not silently redirected to
+personal). Deletion always requires write/admin. Counter updates hold both the in-process
 `_playbook_outcome_lock` and a cross-process `fcntl` lock on a lock file under the dataset
 directory, so concurrent scoring from multiple replicas does not lose increments.
 
@@ -551,22 +557,63 @@ things:
   otherwise-equal records but never outweigh decay). Kind weights: playbook 1.0, decision
   0.85, preference 0.75, project-summary 0.6, note 0.5, session_history 0.35.
 - **Decay**: `importance × exp(-ln2 × age_days / half_life)`, half-life **30 days**.
-- **Archive set**: a record is archived only when its decayed score is below the floor
-  (**0.15**) **and** it was never accessed **and** its kind is not protected. All three,
-  because any one alone archives something valuable. `playbook` is a protected kind and is
-  never auto-archived. Nothing in this package increments `access_count` today — recall does
-  not count — so the "never accessed" condition is always true in practice; and an undated
-  record is scored at age 0, which keeps its score at its kind weight (≥ 0.35) and above the
-  floor. The pass therefore reports a plan and archives little until a recall-side counter
-  exists. A record that carries no date is never archived on a guess.
+- **Archive set**: a record becomes `action: "archive"` only when its decayed score is
+  below the floor (**0.15**) **and** it carries a **present access counter that reads zero**
+  **and** its kind is not protected. All three, because any one alone archives something
+  valuable — and a missing counter is treated as UNKNOWN, never as zero (an uncounted record
+  is report-only with `archive_blocked: "no-access-counter"`). `playbook` is a protected kind
+  and is never auto-archived. **In practice the archive half is report-only today:** access
+  counters (`access_count` / `hits` / `recall_count`) are server-owned fields stripped from
+  client metadata, and **no server path currently increments them** — so `plan_consolidation`
+  reports `stats.archive_report_only: true` and counts would-be archives in
+  `stats.archive_suppressed_no_counter`, and `apply_plan(dry_run=False)` archives nothing
+  (`skipped_no_access_counter` lists the blocked ids) until a recall/write path stamps an
+  explicit counter. An undated record is scored at age 0 and is never archived on a guess.
 - **Contradictions**: near-duplicate pairs (cosine ≥ **0.92**) whose advice markers point in
   opposite directions. Always report-only (up to 200 pairs): a wrong automatic merge is
   unrecoverable.
 
-Dry run writes nothing. Applying deletes the archive set and writes decay scores back as a
-payload patch, so the next pass is explainable. There is deliberately **no scheduled
-consolidation job** — it is an operator action. If you add a cron entry, set
+Dry run writes nothing. Applying archives the eligible archive set (currently empty — see
+above) and writes decay scores back as a payload patch, so the next pass is explainable.
+Check `stats.archive_report_only` before expecting deletions. There is deliberately **no
+scheduled consolidation job** — it is an operator action. If you add a cron entry, set
 `concurrencyPolicy: Forbid` so passes never overlap.
+
+### 3.5.1 Memory synthesis — the LLM rewrite pass (REST + UI)
+
+The lifecycle pass above never *merges* records. The second half is
+`memory_synthesis.py` + `memory_synthesis_runner.py`: an on-demand, LLM-backed
+synthesis that rewrites clusters of memories into fewer curated cards. It is
+**REST-only** (no MCP tool) and writes nothing until an admin applies a
+completed plan.
+
+- **Plan (pure).** `plan_synthesis` groups indexed memories by their
+  `[MEMORY INDEX | project: …]` header (never by full text), splits large projects
+  into parts bounded by `max_cluster_chars`, and skips projects below
+  `min_cluster_size`. `playbook` records are protected and excluded from every
+  cluster.
+- **Rewrite (runner).** For each cluster the runner renders the prompt and calls
+  the chat model (per-cluster calls bounded by `cluster_timeout_s`), then builds
+  merged cards. A failed or unparseable cluster contributes nothing — the pass
+  degrades to "fewer merges", never "lost memories".
+- **Apply invariant.** A record is deleted ONLY if some new card names it in
+  `metadata.merged_from_ids`; `playbook` records are never deleted; protections
+  are re-read from the live store at apply time. A generated procedure is born
+  `playbook-candidate` with 0/0 counters and `outcome_source: "inferred"`.
+- **Surface.** Homepage **Consolidate** card (summary → Plan → poll → preview →
+  admin Apply), Admin **Consolidation model** card (override URL/model/key/Test),
+  and 11 REST routes — see [API.md](API.md) § 8. Gates:
+  `RAG_MEMORY_CONSOLIDATION_ALLOWED` (default **off** for non-admin identities; a
+  per-user `allow_consolidation` overlay override wins in either direction) and
+  `RAG_MEMORY_CONSOLIDATION_COOLDOWN_SECONDS` (default `86400`). The whoami
+  `flags` and `/api/memory/summary` report `may_consolidate` and the cooldown.
+- **Model override.** A deployment-level URL/model/key override
+  (`{DATA_PATH}/access/memory-consolidator.json`, 0600, write-only key; unset =
+  the RAG system's configured LLM), managed from the Admin card or
+  `/api/admin/memory/consolidator*`.
+- **Report-only archive stays separate.** Do not confuse synthesis' merged-card
+  deletions (governed by `merged_from_ids` + admin apply) with the lifecycle
+  pass' archive set (report-only until access counters exist).
 
 ### 3.6 What is deliberately absent
 
@@ -695,12 +742,14 @@ single-user fallback).
   at least one gateway tool call; a clean final-answer-only turn is skipped; no usable verdict
   → skipped (§ 3.4). Do not also score those ids manually; score once yourself only a playbook
   you applied that the gateway did not score.
-- **Scoring permission (the narrow allowance).** Writing a counter to the **deployment
-  default** playbook dataset is allowed to any caller who can **read** it — the narrow
-  "score/emit" allowance — so every team member can score and emit team playbooks without an
-  rw grant on the team store. A **custom** playbook dataset (an explicit binding to anything
-  other than the default) needs the normal write gate. The allowance does **not** extend to
-  deletion: deleting a shared playbook requires rw/admin on the owning scope.
+- **Scoring permission (the narrow allowance).** Writing a counter to an **existing**
+  playbook in the **deployment default** playbook dataset is allowed to any caller who can
+  **read** it — the narrow read-to-score allowance. **Emitting or superseding** a playbook is
+  not covered: it requires normal write access on the target dataset (a reader cannot seed
+  or overwrite the shared store), and a **custom** playbook dataset (an explicit binding to
+  anything other than the default) needs the normal write gate even to score. The allowance
+  does **not** extend to deletion: deleting a shared playbook requires rw/admin on the owning
+  scope.
 - **Listing.** `list_memories(..., scope="playbooks")` lists the resolved playbook dataset
   (playbooks only, never `session_history`); the default `scope="memory"` is unchanged.
 - **Deletion (`delete_memory`).** Locates each id in the personal memory dataset and the
@@ -797,8 +846,8 @@ record and merging unique concrete steps/failure modes into it. The emission qua
    /api/datasets/team-playbooks/documents/{id}` for drops; `POST
    /api/datasets/team-playbooks/documents` (or `add_memory`) for merged canonicals. The
    team store is public; a protected store needs its password (or a write grant), and
-   deletions need rw/admin on the owning dataset — the narrow score/emit allowance never
-   covers deletion.
+   emitting, superseding and deleting need rw/admin on the owning dataset — the narrow
+   read-to-score allowance never covers them.
 5. **Verify** counts, a handful of probe recalls (`matched`, labels, no duplicates) and
    `get_dataset_info`; keep the backup until the result is accepted.
 
@@ -952,7 +1001,7 @@ Shared playbooks live in the team store and follow the same write gate as any ot
 correct a shared playbook, write the corrected procedure (same task signature + different
 steps creates a variant that recall reports against the old one; the same procedure
 supersedes in place and inherits the counters) and score it. Deleting a shared playbook needs
-rw/admin on the team dataset — the narrow score/emit allowance does not cover deletion.
+rw/admin on the team dataset — the narrow read-to-score allowance does not cover emitting, superseding or deletion.
 
 Two curation scripts ship in `scripts/`:
 
@@ -999,10 +1048,14 @@ Two curation scripts ship in `scripts/`:
 | `src/multimodal_rag/utils/access_store.py` | per-identity ★ and playbook bindings, selections, saved passwords, `RAG_PLAYBOOKS_ENABLED` / `RAG_PLAYBOOK_DEFAULT` |
 | `src/multimodal_rag/dataset_manager.py` | memory write, supersede, playbook supersession, chunking |
 | `src/multimodal_rag/playbook.py` | store-side playbook contract: key, fingerprint, ranking, conflicts, formatting |
-| `src/multimodal_rag/memory_consolidation.py` | importance/decay planner and the archive/contradiction pass |
-| `src/multimodal_rag/api_server.py` | `/api/access/*` (self-mint, ★, playbook binding, selections), dataset create/select, short-term memory |
+| `src/multimodal_rag/memory_consolidation.py` | importance/decay planner and the archive/contradiction pass (report-only archive until access counters exist) |
+| `src/multimodal_rag/memory_synthesis.py` | pure LLM-synthesis half: index, cluster plan, prompts, merged-card construction, apply invariants (§ 3.5.1) |
+| `src/multimodal_rag/memory_synthesis_runner.py` | drives a synthesis pass end to end against the chat model (per-cluster calls, timeout, failure policy); writes nothing itself |
+| `src/multimodal_rag/utils/memory_consolidator_config.py` | deployment-level consolidator model override (URL/model/write-only API key at `{DATA_PATH}/access/memory-consolidator.json`) |
+| `src/multimodal_rag/api_server.py` | `/api/access/*` (self-mint, ★, playbook binding, selections), dataset create/select, short-term memory, `/api/memory/summary`, `/api/memory/consolidation/*`, `/api/admin/memory/consolidation/*`, `/api/admin/memory/consolidator*` (§ 3.5.1, [API.md](API.md) § 8) |
 | `src/multimodal_rag/templates/access.html` | the `/access` page: dataset selection, unlock, ★ memory binding, 📘 shared-playbook binding, key minting |
-| `src/multimodal_rag/templates/index.html` | the homepage memory panel and the one-click create flow |
+| `src/multimodal_rag/templates/index.html` | the homepage memory panel and the one-click create flow, the **Consolidate** card (summary / Plan / preview / admin Apply) and the Admin **Consolidation model** card |
+| `src/multimodal_rag/utils/access_store.py` | (also) `RAG_MEMORY_CONSOLIDATION_ALLOWED` / `RAG_MEMORY_CONSOLIDATION_COOLDOWN_SECONDS` gates and the per-user consolidation override |
 | `openwebui_extension/filter.py` | OWUI inlet (recall) + outlet (distil/store), per-user HMAC, auto-create |
 | `harness_mods/opencode-memory/` | opencode plugin and tool templates |
 | `harness_mods/opencode.jsonc` | opencode MCP config template |

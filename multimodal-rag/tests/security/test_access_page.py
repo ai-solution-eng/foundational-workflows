@@ -53,12 +53,10 @@ def test_access_page_is_public_under_auth(monkeypatch):
 
 @pytest.mark.skipif(not _ACCESS_TEMPLATE.exists(), reason="access.html not yet present")
 def test_access_page_injects_no_api_key():
-    """The operator dashboard embeds RAG_API_KEY as a meta tag (its own auth
-    boundary context); /access must NEVER carry any key material — under D15
-    it is used with per-user registry keys and an injected deployment key
-    would leak admin credentials onto a public page.  The meta tag NAME may
-    legitimately appear in the page's own JS (it must not read it); no KEY
-    VALUE may ever appear."""
+    """No HTML page ever carries key material.  Audit 2026-12-21 Critical 2
+    removed the legacy meta-key injection from the operator dashboard (/),
+    so /access joins it: neither route injects a ``rag-api-key`` meta tag nor
+    embeds any key value — the page prompts for the key client-side."""
     page = asyncio.run(api.access())
     # No injected meta tag (the route never adds one).
     assert '<meta name="rag-api-key"' not in page

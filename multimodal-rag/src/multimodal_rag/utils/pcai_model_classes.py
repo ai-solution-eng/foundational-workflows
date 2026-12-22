@@ -118,17 +118,31 @@ def model_pool_max_keepalive_connections() -> int:
 _MODEL_REQUEST_TIMEOUT = httpx2.Timeout(600.0, connect=30.0)
 
 
-# TLS verification for "remote" model endpoints.  PCAI endpoints use
-# self-signed certs, so the legacy default is verify=False; operators who
-# can pin the platform CA should set REMOTE_CA_BUNDLE to a .crt/.pem bundle
-# and verification will be performed against it (strictly better — it also
-# protects the bearer API keys in flight).
+# TLS verification for "remote" model endpoints.  Verification is ON by
+# default against the system trust store.  Operators who pin the platform CA
+# set REMOTE_CA_BUNDLE to a .crt/.pem bundle and verification is performed
+# against it; a REMOTE_CA_BUNDLE path that does not exist FAILS CLOSED (raises
+# RuntimeError) rather than silently degrading.  Verification is disabled only
+# when the operator explicitly opts in with REMOTE_TLS_INSECURE (truthy:
+# "1", "true", "yes", "on", case-insensitive) for legacy self-signed peers
+# with no usable CA -- warned about once per process.
 _REMOTE_CA_BUNDLE = os.environ.get("REMOTE_CA_BUNDLE", "")
+_REMOTE_TLS_INSECURE = os.environ.get("REMOTE_TLS_INSECURE", "")
 _REMOTE_VERIFY_WARNED = False
+_REMOTE_TLS_INSECURE_TRUTHY = frozenset({"1", "true", "yes", "on"})
+
+
+def _remote_tls_insecure_opt_in() -> bool:
+    """True only for an explicit ``REMOTE_TLS_INSECURE`` opt-in ("1"/"true"/"yes"/"on").
+
+    Case-insensitive exact match: anything else (empty, "0", "false", "no",
+    "off", padded values, ...) is treated as not set.
+    """
+    return str(_REMOTE_TLS_INSECURE or "").lower() in _REMOTE_TLS_INSECURE_TRUTHY
 
 
 def _warn_once_insecure_tls(reason: str) -> None:
-    """One-time stderr notice that remote TLS verification is disabled.
+    """One-time stderr notice that remote TLS verification was explicitly disabled.
 
     Printed (not logged) because CLI entry points commonly raise the root
     logger level above WARNING, which would silence a logger.warning here.
@@ -138,9 +152,11 @@ def _warn_once_insecure_tls(reason: str) -> None:
         return
     _REMOTE_VERIFY_WARNED = True
     print(
-        f"[security] {reason} Bearer tokens are unauthenticated against MITM "
-        "on untrusted networks. Set REMOTE_CA_BUNDLE=/path/to/ca-bundle.pem "
-        "(platform CA) to enable certificate verification.",
+        f"[security] {reason} This is the explicit REMOTE_TLS_INSECURE opt-in: "
+        "bearer tokens are unauthenticated against MITM on untrusted networks. "
+        "Unset REMOTE_TLS_INSECURE to verify against the system trust store, or "
+        "set REMOTE_CA_BUNDLE=/path/to/ca-bundle.pem (platform CA) to verify "
+        "against the pinned bundle.",
         file=sys.stderr,
     )
 
@@ -148,23 +164,44 @@ def _warn_once_insecure_tls(reason: str) -> None:
 def _remote_verify() -> str | bool:
     """TLS verification setting for *remote* model endpoints.
 
-    Returns the pinned CA bundle when ``REMOTE_CA_BUNDLE`` is set and exists
-    (verification ON against that bundle), else ``False`` (the legacy
-    self-signed-PCAI behaviour, warned about once per process).  Local
-    in-cluster endpoints keep normal system-CA verification.
+    Resolved in this order:
+
+    1. ``REMOTE_CA_BUNDLE`` set and the path exists -> verify against that
+       pinned CA bundle (returned as the string).
+    2. ``REMOTE_CA_BUNDLE`` set but the path is missing -> fail closed: raise
+       ``RuntimeError``.  Verification never silently falls back to disabled;
+       the caller must fix the path or set ``REMOTE_TLS_INSECURE=true``.
+       (With that explicit opt-in set, this step yields ``False`` + one warning.)
+    3. ``REMOTE_TLS_INSECURE`` truthy -> ``False`` (explicit opt-in for legacy
+       self-signed peers), with a one-time stderr warning.
+    4. Otherwise -> ``True``: verify against the system trust store.
+
+    Local in-cluster endpoints keep normal system-CA verification.
     """
+    insecure = _remote_tls_insecure_opt_in()
     if _REMOTE_CA_BUNDLE:
         if os.path.exists(_REMOTE_CA_BUNDLE):
             return _REMOTE_CA_BUNDLE
+        if insecure:
+            _warn_once_insecure_tls(
+                f"REMOTE_CA_BUNDLE={_REMOTE_CA_BUNDLE!r} does not exist and "
+                "REMOTE_TLS_INSECURE is set — TLS verification is DISABLED for "
+                "remote model endpoints."
+            )
+            return False
+        raise RuntimeError(
+            f"REMOTE_CA_BUNDLE={_REMOTE_CA_BUNDLE!r} does not exist. Remote model TLS "
+            "verification cannot fall back to disabled: fix REMOTE_CA_BUNDLE to point "
+            "at an existing CA bundle, or set REMOTE_TLS_INSECURE=true to explicitly "
+            "opt in to insecure remote model connections."
+        )
+    if insecure:
         _warn_once_insecure_tls(
-            f"REMOTE_CA_BUNDLE={_REMOTE_CA_BUNDLE!r} does not exist — falling back to "
-            "TLS verification DISABLED for remote model endpoints."
+            "TLS certificate verification is DISABLED for remote model endpoints "
+            "(REMOTE_TLS_INSECURE opt-in)."
         )
         return False
-    _warn_once_insecure_tls(
-        "TLS certificate verification is DISABLED for remote model endpoints (self-signed PCAI ingress)."
-    )
-    return False
+    return True
 
 
 def _client_verify(remote: bool) -> str | bool:
@@ -232,9 +269,10 @@ def _shared_http_client() -> httpx2.Client:
 def _shared_remote_http_client() -> httpx2.Client:
     """The process-wide client for remote endpoints, built on first use.
 
-    Built lazily because constructing it calls _client_verify(remote=True),
-    which emits the one-time "TLS verification disabled" notice. At import that
-    notice fired for every process that merely imported the module -- including
+    Built lazily because constructing it resolves the remote TLS policy via
+    _client_verify(remote=True): it may emit the one-time explicit-opt-in
+    notice or raise RuntimeError on a missing REMOTE_CA_BUNDLE. At import that
+    would affect every process that merely imported the module -- including
     ones that only ever talk to in-cluster endpoints.
     """
     client = globals().get("_SHARED_REMOTE_HTTP_CLIENT")
@@ -326,10 +364,13 @@ def _fetch_model_ids(
 ) -> tuple[list[str], str]:
     """One ``GET {base_url}/models`` probe: (model ids, error reason).
 
-    ``base_url`` is the OpenAI base URL (root + ``"/v1"``). Never raises: a
-    down endpoint or a non-200 answer comes back as an empty list plus a
-    human-readable reason; a reachable endpoint that lists no models returns
-    ``([], "")`` (an empty answer is not a failure). Auto-discovery (which
+    ``base_url`` is the OpenAI base URL (root + ``"/v1"``). Never raises for
+    network/HTTP failures: a down endpoint or a non-200 answer comes back as an
+    empty list plus a human-readable reason; a reachable endpoint that lists no
+    models returns ``([], "")`` (an empty answer is not a failure). The ONE
+    exception is the fail-closed TLS policy: a missing ``REMOTE_CA_BUNDLE``
+    raises ``RuntimeError`` here (from client construction, before the try
+    block) and is never swallowed into an error string. Auto-discovery (which
     wants the first id, and caches it) and the webapp's model dropdown (which
     wants the whole list, uncached) share this one probe so both always see
     exactly the same models.
@@ -355,10 +396,12 @@ def discover_model_name(base_url: str, api_key: str = "", remote: bool = True) -
 
     ``base_url`` is the OpenAI base URL (root + ``"/v1"``).  PCAI/vLLM endpoints
     serve a single model, so the first ``data[].id`` is returned.  Returns
-    ``""`` on any failure (network, non-200, empty list) -- keeping this
-    best-effort so a transient blip never hard-fails the caller.  Successful
-    lookups are cached per URL; failures carry a short negative-TTL so a
-    down endpoint is not re-probed on every single construction.
+    ``""`` on any discovery failure (network, non-200, empty list) -- keeping
+    this best-effort so a transient blip never hard-fails the caller.
+    Successful lookups are cached per URL; failures carry a short negative-TTL
+    so a down endpoint is not re-probed on every single construction.  A
+    missing ``REMOTE_CA_BUNDLE`` is NOT a discovery failure: the fail-closed
+    TLS ``RuntimeError`` propagates to the caller.
     """
     url = f"{base_url}/models"
     cached = _discovered_model_names.get(url)
@@ -556,8 +599,9 @@ async def _get_mcp_servers(
         try:
             params: dict[str, Any] = {
                 "url": cfg["url"],
-                # TLS-bypass httpx2 factory (PCAI ingress serves self-signed
-                # certs); defined below.
+                # TLS-policy-aware httpx2 factory (verification ON by default,
+                # REMOTE_CA_BUNDLE pins the CA, explicit REMOTE_TLS_INSECURE
+                # opts out); defined below.
                 "httpx_client_factory": _streamable_http_factory,
                 # Skip the session-terminate DELETE on cleanup - the PCAI
                 # istio ingress doesn't support DELETE on /mcp and the call
@@ -597,10 +641,12 @@ def _streamable_http_factory(
     auth: httpx2.Auth | None = None,
 ) -> httpx2.AsyncClient:
     """httpx2 client factory for MCPServerStreamableHttp (MCP Python SDK v2).
-    TLS verification follows the same REMOTE_CA_BUNDLE toggle as the main
-    remote clients (PCAI ingress serves self-signed certs, so it defaults
-    to disabled with a one-time warning). Mirrors the default factory
-    signature so it can be dropped in via params['httpx_client_factory']."""
+    TLS verification follows the same policy as the main remote clients: ON
+    against the system trust store by default, pinned to ``REMOTE_CA_BUNDLE``
+    when set, and disabled only under the explicit ``REMOTE_TLS_INSECURE``
+    opt-in (one-time warning). A missing ``REMOTE_CA_BUNDLE`` raises
+    ``RuntimeError`` (fail closed). Mirrors the default factory signature so
+    it can be dropped in via params['httpx_client_factory']."""
     kwargs: dict = {"follow_redirects": False, "verify": _remote_verify()}
     if timeout is not None:
         kwargs["timeout"] = timeout
@@ -763,8 +809,10 @@ class BaseModel:
         if not self.model_name and self.currently_deployed:
             self.model_name = self._discover_model_name()
         if self.model_usage == "remote":
-            # One-time notice that remote TLS is unverified. Emitted here, not
-            # at import, so it only fires for processes that actually go remote.
+            # Resolve the remote TLS policy early: fail closed on a missing
+            # REMOTE_CA_BUNDLE, or emit the one-time notice only when
+            # REMOTE_TLS_INSECURE explicitly opts out. Not at import, so it
+            # only fires for processes that actually go remote.
             _remote_verify()
 
     def _discover_model_name(self) -> str:
@@ -908,11 +956,14 @@ class BaseModel:
         """Switch this model to its externally reachable ingress URL.
 
         Sets model_usage to "remote" and drops every cached client/property, so
-        the next access rebuilds against url_remote (TLS-verified unless
-        REMOTE_CA_BUNDLE points at a platform CA bundle).
+        the next access rebuilds against url_remote. Remote TLS is verified by
+        default (system trust store, or the pinned CA in ``REMOTE_CA_BUNDLE``);
+        raises ``RuntimeError`` when ``REMOTE_CA_BUNDLE`` points at a missing
+        path, and warns once only under the explicit ``REMOTE_TLS_INSECURE``
+        opt-in.
         """
         self.model_usage = "remote"
-        _remote_verify()  # one-time notice: remote TLS is unverified
+        _remote_verify()  # fail closed on a bad REMOTE_CA_BUNDLE; warn only on explicit opt-in
         self._clear_cached_class_elements()
 
     def local(self) -> None:
@@ -928,9 +979,10 @@ class BaseModel:
     # -- curl recipes -----------------------------------------------------
     # Every base function is one HTTP request, so each class can render the
     # curl equivalent of its own API. The TLS posture is the real one: a local
-    # endpoint is plain in-cluster HTTP (no flags), a remote PCAI ingress is
-    # HTTPS with a self-signed certificate, so the command needs the pinned CA
-    # bundle (REMOTE_CA_BUNDLE) or curl -k.
+    # endpoint is plain in-cluster HTTP (no flags); a remote HTTPS endpoint is
+    # verified against the system trust store by default, against
+    # REMOTE_CA_BUNDLE when pinned, and renders curl -k only under the
+    # explicit REMOTE_TLS_INSECURE opt-in (a missing CA bundle fails closed).
 
     #: Rendered when a class has no HTTP base functions to show.
     _curl_empty_note = "no HTTP base functions to curl"
@@ -966,13 +1018,14 @@ class BaseModel:
         Mirrors the verification the real client uses (``_client_verify``):
 
         * local, in-cluster HTTP -> no flags at all;
-        * HTTPS verified against the system CA store -> no flags;
+        * HTTPS verified against the system CA store (the default) -> no flags;
         * remote with REMOTE_CA_BUNDLE -> ``--cacert`` (``--capath`` for a dir);
-        * remote with verification disabled (the PCAI self-signed default) ->
-          ``-k``, curl's ``--insecure``.
+        * remote with the explicit REMOTE_TLS_INSECURE opt-in -> ``-k``,
+          curl's ``--insecure``.
 
-        May emit the one-time "remote TLS unverified" notice, exactly as
-        constructing a remote client does.
+        Raises ``RuntimeError`` when ``REMOTE_CA_BUNDLE`` is set to a missing
+        path (fail closed, via ``_client_verify``), and may emit the one-time
+        explicit-opt-in notice exactly as constructing a remote client does.
 
         Returns
         -------
@@ -989,10 +1042,13 @@ class BaseModel:
         if isinstance(verify, str):
             flag = "--capath" if os.path.isdir(verify) else "--cacert"
             return [flag, verify], f"HTTPS verified against the pinned CA bundle {verify!r}"
-        reason = "self-signed PCAI ingress certificate"
-        if selected == "remote" and _REMOTE_CA_BUNDLE and not os.path.exists(_REMOTE_CA_BUNDLE):
-            reason = f"REMOTE_CA_BUNDLE={_REMOTE_CA_BUNDLE!r} does not exist"
-        return ["-k"], f"HTTPS with verification DISABLED ({reason}); -k is curl's --insecure"
+        return (
+            ["-k"],
+            (
+                "HTTPS with verification DISABLED by the explicit REMOTE_TLS_INSECURE opt-in; "
+                "-k is curl's --insecure"
+            ),
+        )
 
     def base_curl_operations(self, usage: Literal["local", "remote"] | None = None) -> dict[str, CurlOperation]:
         """The HTTP requests behind this model's base functions.
@@ -1094,9 +1150,9 @@ class BaseModel:
         usage:
             "local" or "remote"; defaults to this model's model_usage. The
             command carries the matching TLS handling: none for in-cluster
-            HTTP, ``--cacert`` / ``--capath`` for a pinned CA bundle, ``-k``
-            when remote verification is disabled (the PCAI self-signed
-            default). Passing the other side does NOT switch the model.
+            HTTP, ``--cacert`` / ``--capath`` for a pinned CA bundle, and
+            ``-k`` only under the explicit ``REMOTE_TLS_INSECURE`` opt-in.
+            Passing the other side does NOT switch the model.
         include_api_key:
             False (default) redacts the bearer token to ``$PCAI_API_KEY`` so
             the text is safe to log; True inlines the model's api_key so the
@@ -1114,6 +1170,9 @@ class BaseModel:
         ValueError
             operation is not one of this class's base functions, or usage is
             neither "local" nor "remote".
+        RuntimeError
+            Remote rendering with ``REMOTE_CA_BUNDLE`` set to a missing path
+            (TLS verification fails closed rather than disabling itself).
 
         Examples
         --------

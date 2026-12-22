@@ -842,8 +842,13 @@ _STEP_PLACEHOLDER_RE = re.compile(r"(?:step|item|phase)\s*\d+|<[^>]*>")
 # HIGH-CONFIDENCE shapes only (a false positive omits one playbook; a false
 # negative writes a secret into the team store): PEM private keys, AWS access
 # key ids, GitHub tokens, provider sk- keys, JWTs, Bearer tokens, and
-# password/secret/token assignments of 8+ token characters. Calibrated: zero
-# matches across the 348-record corpus. Emails are deliberately NOT matched -
+# password/secret/token assignments of 8+ token characters. The assignment
+# keyword may be a SEGMENT of a snake_case/kebab-case identifier
+# (client_secret, secret_key, aws_secret_access_key, access_token, x-api-key):
+# a plain \b before the keyword missed *_secret/*_key shapes because "_" is a
+# word character. Segments split on "_"/"-", so plurals like "max_tokens:" and
+# prose words like "secretary:" do NOT match. Calibrated: zero matches across
+# the 348-record corpus. Emails are deliberately NOT matched -
 # "git@github.com:org/repo.git" is an ordinary clone target.
 _CREDENTIAL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("PEM private key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
@@ -854,7 +859,12 @@ _CREDENTIAL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("Bearer token", re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{16,}")),
     (
         "credential assignment",
-        re.compile(r"(?i)\b(?:password|passwd|api[_-]?key|secret|token)\s*[:=]\s*['\"]?[A-Za-z0-9_./+=-]{8,}"),
+        re.compile(
+            r"(?i)(?<![A-Za-z0-9])(?:[A-Za-z0-9]+[_-])*"
+            r"(?:password|passwd|api[_-]?key|secret|token)"
+            r"(?:[_-](?:access[_-]?key|key|secret|token|id|hash|value|password|passwd))*"
+            r"['\"]?\s*[:=]\s*['\"]?[A-Za-z0-9_./+=-]{8,}"
+        ),
     ),
 )
 

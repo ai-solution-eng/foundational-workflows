@@ -243,9 +243,12 @@ def _oidc_stub_env(tmp_path: Path) -> tuple[dict[str, str], Path]:
     stdin_log.write_bytes(b"")
     home = tmp_path / "home"
     home.mkdir()
+    tmpdir = tmp_path / "tmp"
+    tmpdir.mkdir()
     env = {
         "PATH": f"{bindir}:{os.environ.get('PATH', '')}",
         "HOME": str(home),
+        "TMPDIR": str(tmpdir),
         "W4_CURL_ARGV_LOG": str(argv_log),
         "W4_CURL_STDIN_LOG": str(stdin_log),
     }
@@ -298,16 +301,19 @@ def test_oidc_script_verifies_tls_with_the_platform_ca(tmp_path: Path) -> None:
         assert "--cacert" in argv and str(ca) in argv, f"curl did not use the CA bundle: {argv}"
 
 
-def test_oidc_script_warns_loudly_when_no_ca_bundle_exists(tmp_path: Path) -> None:
-    """P2-15: the -k fallback must be loud, never silent."""
+def test_oidc_script_never_disables_tls_without_a_ca_bundle(tmp_path: Path) -> None:
+    """P2-15 + 2026-12-21: no CA bundle must still verify (system store), never -k."""
     env, argv_log = _oidc_stub_env(tmp_path)
 
     proc = _run_oidc_script(tmp_path, env)
 
     assert proc.returncode == 0, proc.stderr
-    assert "WARNING" in proc.stderr and "DISABLED" in proc.stderr
+    assert "system CA store" in proc.stderr
     invocations = [json.loads(line) for line in argv_log.read_text(encoding="utf-8").splitlines()]
-    assert invocations and all("-k" in argv for argv in invocations)
+    assert invocations, "the script made no curl calls"
+    for argv in invocations:
+        assert "-k" not in argv, f"curl ran with verification disabled: {argv}"
+        assert "--cacert" not in argv, "no CA bundle was configured, so none should be passed"
 
 
 # ===========================================================================

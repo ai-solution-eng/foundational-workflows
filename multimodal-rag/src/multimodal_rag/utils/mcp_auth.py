@@ -625,8 +625,13 @@ def transport_security_from_env() -> "TransportSecuritySettings | None":
     K8S-MCP's fleet-reference semantics:
 
     * With NEITHER ``MCP_HOSTNAME`` nor ``MCP_EXTRA_ALLOWED_HOSTS`` set
-      (local dev), returns None — the SDK's implicit loopback-only
-      protection applies untouched.
+      (local dev), returns None — the MCP SDK's loopback-only default then
+      applies ONLY when the transport app is built with a loopback bind host
+      (``host="127.0.0.1"`` / ``localhost`` / ``::1``; the SDK's sse_app and
+      streamable_http_app auto-enable protection in that case).  With a
+      non-loopback bind (``--host 0.0.0.0``) and neither env set, protection
+      stays OFF — the caller must pass the real bind host as ``host=`` and the
+      deployment MUST wire the two env vars below.
     * With either set, protection is explicitly ON and the Host allowlist
       is: the pinned public FQDN (when set) + the extra in-cluster hosts +
       loopback. ``allowed_origins`` stays the https-only browser form of
@@ -634,7 +639,10 @@ def transport_security_from_env() -> "TransportSecuritySettings | None":
 
     CHART CONTRACT: a server adopting this helper must wire both env vars
     from its chart (``mcpHostname`` / ``extraAllowedHosts`` values) in the
-    SAME change, or in-cluster service-DNS callers start getting 421s.
+    SAME change, or in-cluster service-DNS callers start getting 421s.  The
+    exact Host values are the external endpoint FQDN plus every in-cluster
+    service-DNS spelling of the MCP Service with its port (or a ``:*``
+    port-wildcard form), because the SDK matches entries verbatim.
 
     Lazy SDK import on purpose — this module stays stdlib-only at import
     time (see the module docstring); every consumer is an MCP server and

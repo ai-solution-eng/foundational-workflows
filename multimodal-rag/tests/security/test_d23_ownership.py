@@ -1420,5 +1420,7 @@ def test_media_policy_trusts_own_media_base_url(monkeypatch):
 
     with pytest.raises(ValueError):
         _check_media_url_policy("http://10.0.0.5/secret")
-    # loopback: still allowed (documented)
-    _check_media_url_policy("http://localhost:8000/api/datasets/x/files/i.jpg?token=t")
+    # loopback is NOT the own origin when MEDIA_BASE_URL is public — the old
+    # blanket loopback allowance is gone (audit 2026-12-21, sec-code #4).
+    with pytest.raises(ValueError):
+        _check_media_url_policy("http://localhost:8000/api/datasets/x/files/i.jpg?token=t")

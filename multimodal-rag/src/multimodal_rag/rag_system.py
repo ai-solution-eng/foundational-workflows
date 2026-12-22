@@ -4,6 +4,7 @@ import contextvars
 import os
 import re
 import time
+import weakref
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -69,9 +70,48 @@ logger = logging.getLogger(__name__)
 # executor with the Qdrant search batcher, so concurrent uploads could stall
 # every search on the pod; it now has its own bounded lane (MEDIA_POOL_SIZE).
 _MEDIA_POOL = ThreadPoolExecutor(
-    max_workers=max(1, int(os.environ.get("MEDIA_POOL_SIZE", "2"))),
+    max_workers=max(1, int(os.environ.get("MEDIA_POOL_SIZE", "4"))),
     thread_name_prefix="media-io",
 )
+
+# Bound concurrent VLM/ASR network calls during ingest and retrieval.
+# Preprocessor and Postprocessor each gather one describe/transcribe task per
+# document (up to chunk_size at a time) and concurrent requests multiply that,
+# so without a bound a media-heavy batch can stampede the VLM/ASR endpoints.
+# MODEL_VLM_MAX_CONCURRENCY (default 8, values < 1 clamp to 1).  One semaphore
+# per event loop: asyncio primitives bind to their loop on first use, the same
+# per-loop WeakKeyDictionary pattern as contextualizer._SEMAPHORES.
+_VLM_MAX_CONCURRENCY_ENV = "MODEL_VLM_MAX_CONCURRENCY"
+_VLM_DEFAULT_MAX_CONCURRENCY = 8
+_VLM_SEMAPHORES: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = weakref.WeakKeyDictionary()
+
+
+def _vlm_max_concurrency() -> int:
+    """Max in-flight VLM/ASR calls (MODEL_VLM_MAX_CONCURRENCY, default 8)."""
+    raw = (os.environ.get(_VLM_MAX_CONCURRENCY_ENV) or "").strip()
+    if not raw:
+        return _VLM_DEFAULT_MAX_CONCURRENCY
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        logger.warning(
+            "%s=%r is not an int -- using the default %d",
+            _VLM_MAX_CONCURRENCY_ENV,
+            raw,
+            _VLM_DEFAULT_MAX_CONCURRENCY,
+        )
+        return _VLM_DEFAULT_MAX_CONCURRENCY
+    return max(1, value)
+
+
+def _vlm_semaphore() -> asyncio.Semaphore:
+    """Per-event-loop semaphore bounding concurrent VLM/ASR network calls."""
+    loop = asyncio.get_running_loop()
+    sem = _VLM_SEMAPHORES.get(loop)
+    if sem is None:
+        sem = asyncio.Semaphore(_vlm_max_concurrency())
+        _VLM_SEMAPHORES[loop] = sem
+    return sem
 
 __all__ = ["MultiModalRAGSystem", "MultimodalRAG", "Postprocessor", "Preprocessor"]
 
@@ -505,6 +545,23 @@ def _qdrant_prefer_grpc() -> bool:
     to preserve the single-replica chart's behaviour; the scale chart sets
     ``QDRANT_PREFER_GRPC=true`` for higher throughput at high QPS."""
     return os.environ.get("QDRANT_PREFER_GRPC", "false").lower() in ("true", "1", "yes")
+
+
+def _qdrant_https() -> bool:
+    """Whether Qdrant is reached over TLS.  Defaults to False (plaintext span).
+
+    qdrant-client treats a non-None ``api_key`` as an implicit
+    ``https=True`` when ``https`` is omitted
+    (``self._https = https if https is not None else api_key is not None`` in
+    ``qdrant_client/qdrant_remote.py``).  The chart-deployed Qdrant serves
+    plaintext HTTP/gRPC inside the cluster (no TLS; startup logs "TLS disabled
+    for internal gRPC API"), so enabling QDRANT_API_KEY without pinning
+    ``https=False`` makes every gRPC/REST call fail with
+    ``Tls handshake failed ... WRONG_VERSION_NUMBER`` (live 2026-12-22,
+    v7.3.0).  The API key must never flip the transport to TLS: pin it here
+    and let a TLS-fronted Qdrant opt in explicitly with ``QDRANT_HTTPS=true``.
+    """
+    return os.environ.get("QDRANT_HTTPS", "false").lower() in ("true", "1", "yes")
 
 
 def _qdrant_client_timeout():
@@ -1225,7 +1282,8 @@ async def _transcribe_media(url: str, asr: VoiceModel) -> str:
         mime = _infer_mime(url)
     buf = BytesIO(data)
     buf.name = f"audio.{mime.split('/')[-1]}"
-    result = await asr.asr_async_function_call(file=(buf.name, buf, mime))
+    async with _vlm_semaphore():
+        result = await asr.asr_async_function_call(file=(buf.name, buf, mime))
     return result.text
 
 
@@ -1310,7 +1368,8 @@ async def _describe_doc(
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": content_parts or ""},
         ]
-        response = await vlm.llm_async_chat_function_call(messages)
+        async with _vlm_semaphore():
+            response = await vlm.llm_async_chat_function_call(messages)
     else:
         # Split media across multiple VLM calls, concatenate descriptions
         # (this branch only runs when n_media > max_media_per_prompt).
@@ -1330,7 +1389,8 @@ async def _describe_doc(
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": content_parts or ""},
             ]
-            resp = await vlm.llm_async_chat_function_call(messages)
+            async with _vlm_semaphore():
+                resp = await vlm.llm_async_chat_function_call(messages)
             descriptions.append(resp.choices[0].message.content)
         response_descriptions = descriptions
 
@@ -2065,11 +2125,19 @@ class MultimodalRAG:
 
         if client is None:
             if qdrant_host:
+                # Optional server API key.  Unset/blank => api_key=None, which
+                # is the client default and identical to omitting it.
+                _qdrant_api_key = (os.environ.get("QDRANT_API_KEY") or "").strip() or None
                 client = QdrantClient(
                     host=qdrant_host,
                     port=qdrant_port,
                     prefer_grpc=_qdrant_prefer_grpc(),
+                    # Pin the transport scheme: qdrant-client turns api_key into
+                    # https=True when https is omitted (qdrant_remote.py), which
+                    # breaks the chart's plaintext Qdrant — see _qdrant_https().
+                    https=_qdrant_https(),
                     timeout=_qdrant_client_timeout(),
+                    api_key=_qdrant_api_key,
                 )
             else:
                 client = QdrantClient(path=qdrant_path)
@@ -2315,7 +2383,7 @@ class MultimodalRAG:
                 # non-text key, and any doc the contextualizer SKIPS (memory
                 # docs, twins, no-VLM) never consumes it.  Strip it here so
                 # the guarantee holds on every path, not just the happy one.
-                meta = {k: v for k, v in inp.items() if k not in ("text", _MERGED_CONTEXT_KEY)}
+                meta = {k: v for k, v in inp.items() if k not in ("text", _MERGED_CONTEXT_KEY, "_tier3_ready")}
                 # Metadata-filtered search keys off metadata.file_type —
                 # classify once at ingest from the document source.  Docs
                 # without any source (raw text drops) stay unlabelled.
@@ -2573,8 +2641,9 @@ class MultimodalRAG:
         deduplicate: bool = True,
         dedup_threshold: float | None = None,
         dataset_lifetime: int | None = None,
+        return_report: bool = False,
         **kwargs,
-    ) -> list[str]:
+    ) -> Any:
         """Sync wrapper around :meth:`aadd_to_vector_store`.
 
         ``dataset_lifetime`` is the target dataset's STM lifetime in seconds
@@ -2582,6 +2651,10 @@ class MultimodalRAG:
         dataset — see :meth:`DatasetManager.add_documents`.  It is named
         explicitly rather than swept into ``**kwargs`` because ``**kwargs`` is
         forwarded verbatim to the vector store's upsert.
+
+        ``return_report=True`` returns ``{"ids": [...], "per_document": [[...], ...]}``
+        instead of the bare id list; the default keeps the historical return
+        shape byte-identical.
         """
         return sync_wrapper_safe(
             self.aadd_to_vector_store,
@@ -2590,6 +2663,7 @@ class MultimodalRAG:
                 deduplicate=deduplicate,
                 dedup_threshold=dedup_threshold,
                 dataset_lifetime=dataset_lifetime,
+                return_report=return_report,
                 **kwargs,
             ),
         )
@@ -2606,6 +2680,12 @@ class MultimodalRAG:
         max_px = mpk.get("max_pixels", 0)
         fps = mpk.get("fps", 1.0)
         if max_px <= 0:
+            # Nothing to resize, but still strip the private "already sized"
+            # marker from any flagged doc so it can never reach the payload.
+            if any(isinstance(d, dict) and "_tier3_ready" in d for d in docs):
+                return [
+                    {k: v for k, v in d.items() if k != "_tier3_ready"} if isinstance(d, dict) else d for d in docs
+                ]
             return docs
 
         out: list[str | dict[str, Any]] = []
@@ -2614,6 +2694,11 @@ class MultimodalRAG:
                 out.append(doc)
                 continue
             d = dict(doc)
+            # Producer already sized this doc's image data URLs to the model
+            # pixel budget (ImageProcessor / _save_doc_media).  Pop the marker
+            # here so it never reaches the stored payload; skip the second
+            # decode/PIL-open/re-encode for flagged data URLs below.
+            tier3_ready = bool(d.pop("_tier3_ready", False))
             for key in ("image", "video"):
                 val = d.get(key)
                 if not val:
@@ -2625,6 +2710,11 @@ class MultimodalRAG:
                         resized.append(url)
                         continue
                     if url.startswith("data:") and key != "video":
+                        if tier3_ready:
+                            # Already resized by the producer to this model's
+                            # pixel budget — skip the second decode/encode.
+                            resized.append(url)
+                            continue
                         # Data URL image — resize in-memory
                         import re
 
@@ -2939,8 +3029,9 @@ class MultimodalRAG:
         deduplicate: bool = True,
         dedup_threshold: float | None = None,
         dataset_lifetime: int | None = None,
+        return_report: bool = False,
         **kwargs,
-    ) -> list[str]:
+    ) -> Any:
         """Embed and add documents to the vector store.
 
         Multimodal content (``image``, ``video``, ``audio`` keys) is
@@ -2990,9 +3081,26 @@ class MultimodalRAG:
             await loop.run_in_executor(None, _validate_document_media_refs, list(documents))
 
         # ── 0. Preprocess ───────────────────────────────────────────────────
-        processed = await self._preprocess_docs(documents)
+        # return_report=True tracks which stored point ids came from which
+        # input document.  Tag each input with a private origin key BEFORE
+        # preprocessing (the preprocessor/splitters/twin builders all preserve
+        # unknown dict keys); the key is stripped again before payload build.
+        raw_inputs = list(documents)
+        if return_report:
+            _tagged_inputs: list[str | dict[str, Any]] = []
+            for _origin, _doc in enumerate(raw_inputs):
+                _tagged: dict[str, Any] = dict(_doc) if isinstance(_doc, dict) else {"text": str(_doc)}
+                _tagged["_ingest_origin"] = _origin
+                _tagged_inputs.append(_tagged)
+            processed = await self._preprocess_docs(_tagged_inputs)
+            per_document_ids: list[list[str]] = [[] for _ in raw_inputs]
+        else:
+            processed = await self._preprocess_docs(raw_inputs)
+            per_document_ids = []
         if not processed:
             logger.verbose("  %.2fs add_vs  — no docs to add", time.monotonic() - t0)  # type: ignore[attr-defined]
+            if return_report:
+                return {"ids": [], "per_document": per_document_ids}
             return []
         logger.verbose(  # type: ignore[attr-defined]
             "  %.2fs add_vs  — preprocess (%d docs)",
@@ -3193,6 +3301,20 @@ class MultimodalRAG:
                 all_docs = all_docs[:min_len]
                 sub_embs = sub_embs[:min_len]
 
+            # Per-input-document id mapping (opt-in report mode): pull the
+            # origin markers out BEFORE payload construction, so the private
+            # key can never reach stored metadata.
+            if return_report:
+                origins: list[int | None] = [
+                    int(d["_ingest_origin"]) if isinstance(d, dict) and "_ingest_origin" in d else None
+                    for d in all_docs
+                ]
+                for d in all_docs:
+                    if isinstance(d, dict):
+                        d.pop("_ingest_origin", None)
+            else:
+                origins = []
+
             # ── 2. Build Document payloads ──────────────────────────────────
             sub_docs = self._to_documents(all_docs)
 
@@ -3224,6 +3346,8 @@ class MultimodalRAG:
                 total_skipped += skipped
                 sub_docs = [d for d, dup in zip(sub_docs, results) if not dup]
                 sub_embs = [e for e, dup in zip(sub_embs, results) if not dup]
+                if return_report:
+                    origins = [o for o, dup in zip(origins, results) if not dup]
                 if skipped:
                     logger.info("Dedup: skipped %d of %d document(s)", skipped, len(all_docs))
 
@@ -3236,8 +3360,11 @@ class MultimodalRAG:
             if hasattr(vs, "store"):
                 # ── InMemoryVectorStore ──────────────────────────────────────
                 batch_ids = await vs.aadd_documents(sub_docs, **kwargs)
-                for doc_id, emb in zip(batch_ids, sub_embs):
+                for j, (doc_id, emb) in enumerate(zip(batch_ids, sub_embs)):
                     vs.store[doc_id]["vector"] = emb
+                    origin = origins[j] if j < len(origins) else None
+                    if return_report and origin is not None:
+                        per_document_ids[origin].append(str(doc_id))
                 all_ids.extend(batch_ids)
             else:
                 # ── QdrantVectorStore ────────────────────────────────────────
@@ -3266,6 +3393,9 @@ class MultimodalRAG:
                 for i, (doc, emb) in enumerate(zip(sub_docs, sub_embs)):
                     doc_id = uuid.uuid4().hex
                     all_ids.append(doc_id)
+                    origin = origins[i] if i < len(origins) else None
+                    if return_report and origin is not None:
+                        per_document_ids[origin].append(doc_id)
                     vector: Any = {vector_name: emb} if vector_name else emb
                     if sparse_vectors[i] is not None:
                         # bm25-capable collections are always named-vector
@@ -3365,6 +3495,8 @@ class MultimodalRAG:
             len(all_ids),
             time.monotonic() - t0,
         )  # type: ignore[attr-defined]
+        if return_report:
+            return {"ids": list(all_ids), "per_document": per_document_ids}
         return all_ids
 
     # -- retrieval --------------------------------------------------------------
@@ -3586,6 +3718,7 @@ class MultimodalRAG:
         rrf: "RrfParams | None" = None,
         agentic: bool = False,
         agentic_config: dict[str, Any] | None = None,
+        keep_point_ids: bool = False,
     ) -> list[tuple[Any, float]]:
         """Sync wrapper around :meth:`aretrieve`."""
         return sync_wrapper_safe(
@@ -3602,6 +3735,7 @@ class MultimodalRAG:
                 "rrf": rrf,
                 "agentic": agentic,
                 "agentic_config": agentic_config,
+                "keep_point_ids": keep_point_ids,
             },
         )
 
@@ -3618,8 +3752,14 @@ class MultimodalRAG:
         rrf: "RrfParams | None" = None,
         agentic: bool = False,
         agentic_config: dict[str, Any] | None = None,
+        *,
+        keep_point_ids: bool = False,
     ) -> list[tuple[Any, float]]:
         """Retrieve documents for *query*, optionally with the agentic loop.
+
+        ``keep_point_ids=True`` keeps the internal ``_point_id`` transport key on
+        returned doc dicts (callers such as MCP that need the stored point id);
+        the default False strips it exactly as before.
 
         With `agentic=False` (the default) this is exactly the historical
         single-pass retrieval -- see :meth:`_aretrieve_once`; not one argument,
@@ -3648,6 +3788,7 @@ class MultimodalRAG:
             "need_media": need_media,
             "filters": filters,
             "rrf": rrf,
+            "keep_point_ids": keep_point_ids,
         }
         if not agentic:
             return await self._aretrieve_once(query, query_vector=query_vector, **common)
@@ -3732,6 +3873,8 @@ class MultimodalRAG:
         need_media: bool | None = None,
         filters: dict[str, Any] | None = None,
         rrf: "RrfParams | None" = None,
+        *,
+        keep_point_ids: bool = False,
     ) -> list[tuple[Any, float]]:
         rerank_active = use_reranker and self.reranker is not None
 
@@ -3851,8 +3994,9 @@ class MultimodalRAG:
                 results = await self._abackfill_rerank_media(vs, results)
 
         # Strip the private point-id transport key — plumbing for the media
-        # back-fill, never part of API/MCP responses.
-        if any(isinstance(d, dict) and "_point_id" in d for d, _ in results):
+        # back-fill, never part of API/MCP responses.  keep_point_ids=True is
+        # the opt-in escape hatch for callers that need the stored point id.
+        if not keep_point_ids and any(isinstance(d, dict) and "_point_id" in d for d, _ in results):
             results = [
                 ({k: v for k, v in d.items() if k != "_point_id"} if isinstance(d, dict) else d, score)
                 for d, score in results
@@ -4296,6 +4440,8 @@ class MultiModalRAGSystem:
         rrf=None,
         agentic: bool = False,
         agentic_config: "dict[str, Any] | AgenticConfig | None" = None,
+        *,
+        keep_point_ids: bool = False,
     ):
         return self._rag.retrieve(
             query,
@@ -4305,6 +4451,7 @@ class MultiModalRAGSystem:
             reranker_top_k,
             query_vector=query_vector,
             rrf=rrf,
+            keep_point_ids=keep_point_ids,
             **self._agentic_kwargs(agentic, agentic_config),
         )
 
@@ -4319,6 +4466,8 @@ class MultiModalRAGSystem:
         rrf=None,
         agentic: bool = False,
         agentic_config: "dict[str, Any] | AgenticConfig | None" = None,
+        *,
+        keep_point_ids: bool = False,
     ):
         return await self._rag.aretrieve(
             query,
@@ -4328,6 +4477,7 @@ class MultiModalRAGSystem:
             reranker_top_k,
             query_vector=query_vector,
             rrf=rrf,
+            keep_point_ids=keep_point_ids,
             **self._agentic_kwargs(agentic, agentic_config),
         )
 

@@ -72,6 +72,11 @@ spec:
             - /bin/sh
             - -c
             - |
+              # Qdrant API key (2026-12-21 audit): QDRANT_API_KEY arrives from
+              # the Secret (chart-managed explicit env, or envFrom in
+              # user-secret mode) and is mapped to qdrant's own variable ONLY
+              # when non-empty — an empty opt-out never renders an empty key.
+              if [ -n "${QDRANT_API_KEY:-}" ]; then export QDRANT__SERVICE__API_KEY="$QDRANT_API_KEY"; fi
               ORDINAL="${POD_NAME##*-}"
               SVC="{{ .Values.deployment.name }}-qdrant"
               if [ "$ORDINAL" = "0" ]; then
@@ -81,6 +86,18 @@ spec:
                 echo "Joining existing Qdrant cluster via ${SVC}-0"
                 exec /qdrant/qdrant --bootstrap "http://${SVC}-0.${SVC}:6335/" --uri "http://${POD_NAME}.${SVC}:6335/"
               fi
+          {{- if .Values.modelSecrets.existingSecret }}
+          # User-owned model Secret mode: envFrom both Secrets (later source
+          # wins, same as Redis) so the user Secret's QDRANT_API_KEY overrides
+          # the seeded value; the command wrapper maps it to
+          # QDRANT__SERVICE__API_KEY. Chart-managed mode uses an explicit
+          # secretKeyRef below so qdrant is NOT given the whole model-keys Secret.
+          envFrom:
+            - secretRef:
+                name: {{ .Values.deployment.name }}-model-keys
+            - secretRef:
+                name: {{ .Values.modelSecrets.existingSecret }}
+          {{- end }}
           env:
             - name: QDRANT__CLUSTER__ENABLED
               value: "true"
@@ -93,6 +110,18 @@ spec:
             # (no egress) — hourly ERROR spam otherwise (721 in 9 days).
             - name: QDRANT__TELEMETRY_DISABLED
               value: "true"
+            {{- end }}
+            {{- if not .Values.modelSecrets.existingSecret }}
+            # Qdrant API key (2026-12-21 audit): the chart-managed Secret's
+            # QDRANT_API_KEY gates the qdrant HTTP/gRPC API; clients read the
+            # same key. The command wrapper maps it to QDRANT__SERVICE__API_KEY
+            # only when non-empty (qdrant.allowUnauthenticated: true renders an
+            # empty key = open, pre-audit behaviour).
+            - name: QDRANT_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.deployment.name }}-model-keys
+                  key: QDRANT_API_KEY
             {{- end }}
             - name: POD_NAME
               valueFrom:

@@ -168,6 +168,12 @@ def test_seed_render_is_deterministic(chart):
         # material and stays deterministic unpinned).
         "--set",
         "redis.password=seed-pw",
+        # 2026-12-21: QDRANT_API_KEY (all charts) and EMBED_BATCHER_TOKEN
+        # (large chart) are generated per-render when unset too — pin them.
+        "--set",
+        "qdrant.apiKey=seed-qdrant",
+        "--set",
+        "embedBatcher.token=seed-embed-token",
     )
     assert _render_ok(chart, *args) == _render_ok(chart, *args)
 

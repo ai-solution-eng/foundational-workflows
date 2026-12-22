@@ -42,6 +42,7 @@ Guards that are NOT negotiable
 
 from __future__ import annotations
 
+import inspect
 import json
 import math
 import re
@@ -71,6 +72,12 @@ INFERRED_SOURCE = "inferred"
 #: ``metadata.source`` for merged cards, matching the October curation wave so
 #: provenance stays one vocabulary.
 CURATION_SOURCE = "dsh-curation"
+
+#: Cards per batched ingest call in :func:`apply_synthesis`.  A 300-card pass
+#: used to run one full ingest per card (~300 embed calls, ~300 locked
+#: meta.json writes); 32 cards per call cuts that ~32x while keeping each
+#: chunk's failure domain small enough to fall back per-card.
+APPLY_CHUNK_SIZE = 32
 
 DEFAULT_CONFIG: dict[str, Any] = {
     #: A cluster smaller than this is left alone — merging four summaries saves
@@ -661,20 +668,61 @@ def apply_synthesis(
         return result
 
     successfully_covered: set[str] = set()
-    for addition, ids in valid_additions:
-        try:
-            stored = dm.add_documents(dataset, [addition])
-        except Exception as exc:  # reported, never fatal
-            result["errors"].append(f"add_documents: {exc}")
-            continue
-        stored_ids = [str(point_id) for point_id in (stored or [])]
-        if not stored_ids:
-            # The dedup gate skipped it as a near-duplicate.  Nothing new
-            # exists to replace the sources, so they must survive.
-            result["errors"].append("add_documents: nothing stored (near-duplicate skipped) — sources kept")
-            continue
-        result["added_ids"].extend(stored_ids)
-        successfully_covered.update(ids)
+
+    def _add_per_card(chunk: list[tuple[dict, list[str]]]) -> None:
+        """Per-card ingest path: full isolation, identical to the old loop."""
+        for addition, ids in chunk:
+            try:
+                stored = dm.add_documents(dataset, [addition])
+            except Exception as exc:  # reported, never fatal
+                result["errors"].append(f"add_documents: {exc}")
+                continue
+            stored_ids = [str(point_id) for point_id in (stored or [])]
+            if not stored_ids:
+                # The dedup gate skipped it as a near-duplicate.  Nothing new
+                # exists to replace the sources, so they must survive.
+                result["errors"].append("add_documents: nothing stored (near-duplicate skipped) — sources kept")
+                continue
+            result["added_ids"].extend(stored_ids)
+            successfully_covered.update(ids)
+
+    # Batched apply (audit 2026-12-21 perf H2): cards are independent documents,
+    # so a chunk of them can ride ONE ingest call.  Per-card coverage stays
+    # exact because add_documents(return_report=True) maps stored point ids
+    # back to each input document; a chunk that raises falls back to per-card
+    # calls for THAT chunk only, and a manager without return_report support
+    # (test doubles / older managers) keeps the historical per-card path.
+    try:
+        _supports_report = "return_report" in inspect.signature(dm.add_documents).parameters
+    except (TypeError, ValueError):
+        _supports_report = False
+
+    if _supports_report:
+        for start in range(0, len(valid_additions), APPLY_CHUNK_SIZE):
+            chunk = valid_additions[start : start + APPLY_CHUNK_SIZE]
+            try:
+                report = dm.add_documents(dataset, [addition for addition, _ in chunk], return_report=True)
+            except Exception:
+                # Chunk failed: isolate per card for this chunk only.  Per-card
+                # errors are reported exactly as before.
+                _add_per_card(chunk)
+                continue
+            per_document = report.get("per_document") if isinstance(report, dict) else None
+            if not isinstance(per_document, list) or len(per_document) != len(chunk):
+                # Manager did not honour return_report per input (e.g. returned
+                # a bare id list): fall back to per-card rather than guess a
+                # stored-id -> source mapping.
+                _add_per_card(chunk)
+                continue
+            for index, (addition, ids) in enumerate(chunk):
+                stored_ids = [str(point_id) for point_id in (per_document[index] or [])]
+                if not stored_ids:
+                    result["errors"].append("add_documents: nothing stored (near-duplicate skipped) — sources kept")
+                    continue
+                result["added_ids"].extend(stored_ids)
+                successfully_covered.update(ids)
+    else:
+        _add_per_card(valid_additions)
 
     final_deletions = [memory_id for memory_id in deletable if memory_id in successfully_covered]
     withheld = [memory_id for memory_id in deletable if memory_id not in successfully_covered]
